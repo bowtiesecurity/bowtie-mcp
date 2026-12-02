@@ -6,7 +6,7 @@ Thanks for your interest in contributing! This MCP server lets admins manage the
 
 ```bash
 # Clone the repo
-git clone https://github.com/bowtieworks/bowtie-mcp.git
+git clone https://github.com/bowtiesecurity/bowtie-mcp.git
 cd bowtie-mcp
 
 # Create a virtual environment

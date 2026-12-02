@@ -1,6 +1,6 @@
 # Bowtie MCP Server
 
-[![CI](https://github.com/bowtieworks/bowtie-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/bowtieworks/bowtie-mcp/actions/workflows/ci.yml)
+[![CI](https://github.com/bowtiesecurity/bowtie-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/bowtiesecurity/bowtie-mcp/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/bowtie-mcp)](https://pypi.org/project/bowtie-mcp/)
 [![Python](https://img.shields.io/pypi/pyversions/bowtie-mcp)](https://pypi.org/project/bowtie-mcp/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -13,7 +13,7 @@ An [MCP](https://modelcontextprotocol.io) server for [Bowtie](https://bowtie.wor
 
 It runs on your computer, with your cloud credentials, against your controller. Bowtie hosts no part of it and it sends Bowtie nothing.
 
-<!-- mcp-name: io.github.bowtieworks/bowtie-mcp -->
+<!-- mcp-name: io.github.bowtiesecurity/bowtie-mcp -->
 
 ## Install
 
@@ -185,7 +185,7 @@ This listens on `127.0.0.1:8080` and serves Streamable HTTP at `http://127.0.0.1
 ## Development
 
 ```bash
-git clone https://github.com/bowtieworks/bowtie-mcp.git
+git clone https://github.com/bowtiesecurity/bowtie-mcp.git
 cd bowtie-mcp
 pip install -e ".[dev]"
 pytest

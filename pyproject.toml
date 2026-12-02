@@ -30,8 +30,8 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/bowtieworks/bowtie-mcp"
-Repository = "https://github.com/bowtieworks/bowtie-mcp"
+Homepage = "https://github.com/bowtiesecurity/bowtie-mcp"
+Repository = "https://github.com/bowtiesecurity/bowtie-mcp"
 
 [project.scripts]
 bowtie-mcp = "bowtie_mcp.__main__:main"
