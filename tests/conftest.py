@@ -3,24 +3,46 @@
 from __future__ import annotations
 
 import os
+import sys
+from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
+
+sys.path.insert(0, str(Path(__file__).parent))
 
 # Set required env vars before importing anything from the package
 os.environ.setdefault("BOWTIE_HOST", "https://bt0.test.example.com")
 os.environ.setdefault("BOWTIE_API_KEY_ID", "test-key-id")
 os.environ.setdefault("BOWTIE_API_KEY_SECRET", "bts1_test-secret")
 
+from fake_controller import FakeController  # noqa: E402
+
+from bowtie_mcp import state  # noqa: E402
+from bowtie_mcp.connection import Connection  # noqa: E402
+from bowtie_mcp.controller import Controller  # noqa: E402
+
+# The controller the environment variables above point at.
+ENV_CONNECTION = Connection(
+    "env-bt0-test-example-com", "https://bt0.test.example.com", api_key=("test-key-id", "bts1_test-secret")
+)
+
+
+@pytest.fixture(autouse=True)
+def private_home(tmp_path, monkeypatch):
+    """Never touch the real home folder or keychain from a test."""
+    monkeypatch.setenv("BOWTIE_MCP_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("BOWTIE_MCP_SECRETS", "file")
+
 
 @pytest.fixture(autouse=True)
 def _reset_client():
-    """Reset the global client between tests."""
+    """Reset the cached API clients between tests."""
     import bowtie_mcp.server as server_mod
 
-    server_mod._client = None
+    server_mod._clients.clear()
     yield
-    server_mod._client = None
+    server_mod._clients.clear()
 
 
 @pytest.fixture()
@@ -29,5 +51,27 @@ def mock_client():
     from bowtie_mcp.client import BowtieClient
 
     mock = AsyncMock(spec=BowtieClient)
+    mock.connection = ENV_CONNECTION
     with patch("bowtie_mcp.server._get_client", return_value=mock):
         yield mock
+
+
+@pytest.fixture
+def fake():
+    return FakeController()
+
+
+@pytest.fixture
+def ctl(fake):
+    controller = Controller(fake.host, fake.email, fake.password, transport=fake.transport)
+    yield controller
+    controller.close()
+
+
+@pytest.fixture
+def live(fake):
+    """A deployment record pointing at the fake controller."""
+    state.save("acme", {"name": "acme", "cloud": "existing", "phase": "ready",
+                        "hostname": fake.host, "admin_email": fake.email})
+    state.set_secret("acme", "admin_password", fake.password)
+    return "acme"

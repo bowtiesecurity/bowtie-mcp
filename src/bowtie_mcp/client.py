@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import os
-import uuid
 from typing import Any
 
 import httpx
+
+from bowtie_mcp.connection import Connection, resolve
 
 API_PREFIX = "/-net/api/v0"
 
@@ -29,20 +29,20 @@ class BowtieClient:
     """Async HTTP client for the Bowtie control plane.
 
     Supports two auth modes:
-      1. API key (BOWTIE_API_KEY_ID + BOWTIE_API_KEY_SECRET) — sent as HTTP Basic auth.
-      2. Password (BOWTIE_USERNAME + BOWTIE_PASSWORD) — logs in to obtain a session cookie.
+      1. API key — sent as HTTP Basic auth.
+      2. Password — logs in to obtain a session cookie.
+
+    Where the controller and its sign-in come from (a stored deployment, or
+    the BOWTIE_* environment variables) is decided in connection.py.
     """
 
-    def __init__(self) -> None:
-        host = os.environ.get("BOWTIE_HOST", "").rstrip("/")
-        if not host:
-            raise ValueError("BOWTIE_HOST environment variable is required")
-
-        self._base = host
-        self._api_key_id = os.environ.get("BOWTIE_API_KEY_ID")
-        self._api_key_secret = os.environ.get("BOWTIE_API_KEY_SECRET")
-        self._username = os.environ.get("BOWTIE_USERNAME")
-        self._password = os.environ.get("BOWTIE_PASSWORD")
+    def __init__(self, conn: Connection | None = None) -> None:
+        conn = conn or resolve()
+        self.connection = conn
+        self._base = conn.base_url
+        self._api_key_id, self._api_key_secret = conn.api_key or (None, None)
+        self._username = conn.email
+        self._password = conn.password
         self._client: httpx.AsyncClient | None = None
         self._authenticated = False
 
@@ -52,6 +52,7 @@ class BowtieClient:
                 base_url=self._base,
                 timeout=30.0,
                 follow_redirects=False,
+                headers={"User-Agent": "bowtie-mcp"},
             )
         if not self._authenticated:
             await self._authenticate()

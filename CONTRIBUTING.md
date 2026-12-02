@@ -23,7 +23,7 @@ pip install -e ".[dev]"
 pytest
 ```
 
-Tests use `pytest-httpx` to mock HTTP calls — no running Bowtie controller needed.
+Tests use `pytest-httpx` and a stand-in controller (`tests/fake_controller.py`) — no running Bowtie controller or cloud account needed.
 
 ## Testing Against a Real Controller
 
@@ -47,20 +47,42 @@ Use `--transport sse` if you specifically need the legacy SSE transport.
 ```
 src/bowtie_mcp/
 ├── __init__.py       # Package metadata
-├── __main__.py       # CLI entry point (stdio + HTTP transports)
-├── client.py         # Async HTTP client wrapping the Bowtie REST API
-└── server.py         # MCP server with tool definitions and prompts
+├── __main__.py       # CLI: the server (stdio + HTTP transports), plus connect, show-login, list, status, destroy
+├── app.py            # The one MCP server every tool registers on; shared helpers; staged changes
+├── connection.py     # Which controller a call talks to and how it signs in (keychain, or BOWTIE_* variables)
+├── server.py         # Controller tools and prompts: reads, logs, single-object writes
+├── client.py         # Async HTTP client wrapping the Bowtie REST API, used by server.py
+├── access_tools.py   # list_rules, check_access, propose_change, apply_change, recent_changes
+├── policy.py         # Checks a set of rule changes, turns it into API steps, applies it
+├── controller.py     # Sync session client used by policy.py and the deploy code; secret scrubbing
+├── deploy_tools.py   # plan/apply/status/destroy a deployment; install_client, enroll_this_device
+├── deploy.py         # The deployment state machine
+├── aws.py, gcp.py    # What each cloud needs created and removed
+├── cloudinit.py      # First-boot data for an unattended controller
+├── bootstrap.py      # Settings applied the first time a new controller answers
+├── wizard.py         # The setup wizard, for the bowtie.direct naming option
+├── local_client.py   # Download, verify and install the Bowtie client on this computer; approve it
+└── state.py          # Deployment records, proposals, the change record, secrets
 ```
 
 - **`client.py`** is a thin HTTP wrapper. No business logic — just auth and request/response handling.
-- **`server.py`** owns tool definitions, the confirmation pattern, input construction, and error formatting.
+- **`server.py`** owns its tool definitions, input construction, and error formatting.
+- **`policy.py`** is where a rule change is validated. The controller does not check that a rule points at things that exist, so that happens here.
+
+## How writes work
+
+Nothing a tool does on first call changes the controller. A write tool returns a `change_id` and a preview; `apply_change` carries it out and appends to the local change record.
+
+- Rule, destination, resource, user-group and device-approval changes go through `propose_change` in `access_tools.py`. Add new kinds in `policy.py`.
+- Any other write is one API call, staged with `_change()` in `server.py`.
 
 ## Adding a New Tool
 
 1. Add the HTTP method to `client.py`
 2. Add the tool handler to `server.py` with the `@app.tool()` decorator
-3. For write tools, use the `_confirmation_required()` pattern
-4. Add tests in `tests/test_client.py` and `tests/test_server.py`
+3. For write tools, end with `return await _change(tool_name, action, details, "client_method", [args])`. Do not send anything to the controller before that.
+4. If the tool takes a device id and assigns, deletes or otherwise changes the device, call `_refuse_controller()` first. Controllers appear in the device list and must never be assigned to a user.
+5. Add tests in `tests/test_client.py` and `tests/test_server.py`
 
 ## Code Style
 

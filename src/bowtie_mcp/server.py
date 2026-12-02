@@ -1,36 +1,38 @@
-"""MCP server exposing Bowtie control plane operations as tools and prompts."""
+"""Controller tools and prompts: everything about a live Bowtie control plane.
+
+Deploying a controller and connecting this computer live in deploy_tools.py;
+access rules and the shared apply step live in access_tools.py. All of them
+register on the one server in app.py.
+"""
 
 from __future__ import annotations
 
-import json
 import os
 import uuid
 from typing import Any
 
-from mcp.server.fastmcp import FastMCP
-
+from bowtie_mcp.app import app, stage
 from bowtie_mcp.client import ApiError, BowtieClient
+from bowtie_mcp.connection import Connection
+from bowtie_mcp.controller import scrub
 
 ToolResult = dict[str, Any] | list[Any]
 
-app = FastMCP(
-    "Bowtie MCP Server",
-    instructions="Manage your Bowtie zero-trust network cluster: policies, devices, DNS, users, and more.",
-)
-
-_client: BowtieClient | None = None
+_clients: dict[tuple[str, str], BowtieClient] = {}
+# Automation and CI: carry out single-step changes at once instead of staging them.
 SKIP_CONFIRMATION = os.environ.get("BOWTIE_MCP_SKIP_CONFIRMATION", "").lower() == "true"
 
 
-def _get_client() -> BowtieClient:
-    global _client
-    if _client is None:
-        _client = BowtieClient()
-    return _client
+def _get_client(conn: Connection | None = None) -> BowtieClient:
+    """The API client for the chosen controller (see connection.py for how it is chosen)."""
+    client = BowtieClient(conn)
+    key = (client.connection.label, client.connection.base_url)
+    return _clients.setdefault(key, client)
 
 
 def _ok(data: ToolResult) -> ToolResult:
-    return data
+    # Secret-looking fields (passwords, keys, tokens) never go back to the model.
+    return scrub(data)
 
 
 def _error(tool: str, err: Exception) -> dict[str, Any]:
@@ -39,16 +41,6 @@ def _error(tool: str, err: Exception) -> dict[str, Any]:
         body["status_code"] = err.status_code
         body["detail"] = err.detail
     return body
-
-
-def _confirmation_required(tool: str, action: str, details: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "confirmation_required": True,
-        "tool": tool,
-        "action": action,
-        "details": details,
-        "message": f"Call this tool again with confirm=true to execute: {action}",
-    }
 
 
 # ======================================================================
@@ -133,26 +125,6 @@ async def list_users_in_group(group_id: str) -> ToolResult:
 
 
 # -- Devices -----------------------------------------------------------
-
-
-@app.tool()
-async def list_devices(state: str | None = None) -> ToolResult:
-    """List all devices in the Bowtie organization.
-    Optionally filter by state: 'pending', 'accepted', or 'rejected'.
-    Returns device name, OS, type, assigned user, connection status, and more.
-    Use this to find devices awaiting approval (state='pending')."""
-    try:
-        result = await _get_client().list_devices()
-        devices = result.get("devices", result)
-        if state:
-            devices = {
-                did: dev
-                for did, dev in devices.items()
-                if dev.get("state") == state
-            }
-        return _ok(devices)
-    except Exception as e:
-        return _error("list_devices", e)
 
 
 @app.tool()
@@ -704,12 +676,43 @@ async def query_dns_logs(
 
 
 # ======================================================================
-# Write Tools (require confirmation)
+# Write Tools (staged: each returns a change_id for apply_change)
 # ======================================================================
+#
+# Access rules, destinations, resources, user groups and device approval are
+# changed with propose_change (access_tools.py), which checks a whole change
+# by name. The tools below cover everything else, one object at a time.
 
 
-def _needs_confirmation(confirm: bool) -> bool:
-    return not confirm and not SKIP_CONFIRMATION
+async def _change(
+    tool_name: str,
+    action: str,
+    details: dict[str, Any],
+    method: str,
+    args: list[Any],
+    warnings: list[str] | None = None,
+) -> ToolResult:
+    """Stage one API call for apply_change. Nothing is sent to the controller
+    here. With BOWTIE_MCP_SKIP_CONFIRMATION=true (automation, CI) the call is
+    carried out at once instead."""
+    try:
+        client = _get_client()
+        if SKIP_CONFIRMATION:
+            return _ok(await getattr(client, method)(*args))
+        return stage(client.connection, tool_name, action, details, [method, args], warnings)
+    except Exception as e:
+        return _error(tool_name, e)
+
+
+async def _refuse_controller(device_id: str) -> None:
+    """Controllers show up in the device list. They are never assigned to a
+    user or deleted through these tools."""
+    found = await _get_client().get_device(device_id)
+    device = found.get("device", found) if isinstance(found, dict) else {}
+    if device.get("controller_id") or "controller" in str(device.get("device_os", "")).lower():
+        raise ValueError(
+            "That device is a controller. Controllers are not assigned to users or deleted from here."
+        )
 
 
 # -- User Writes -------------------------------------------------------
@@ -723,9 +726,9 @@ async def upsert_user(
     status: str | None = None,
     user_id: str | None = None,
     username: str | None = None,
-    confirm: bool = False,
 ) -> ToolResult:
     """Create or update a user. Provide user_id to update an existing user.
+    Returns a change_id; nothing changes until apply_change.
 
     Args:
         name: The user's display name.
@@ -734,13 +737,9 @@ async def upsert_user(
         status: One of Active, Disabled.
         user_id: UUID to update an existing user; omit to create a new one.
         username: Optional login username.
-        confirm: Set to true to execute the change. When false, returns a preview.
     """
     data: dict[str, Any] = {"name": name}
-    if user_id:
-        data["id"] = user_id
-    else:
-        data["id"] = str(uuid.uuid4())
+    data["id"] = user_id or str(uuid.uuid4())
     if email:
         data["email"] = email
     if username:
@@ -750,233 +749,87 @@ async def upsert_user(
     if status:
         data["status"] = status
 
+    warnings = []
+    if role in ("Owner", "FullAdministrator"):
+        warnings.append(f"The role {role} gives {name} full control of this network.")
     action = "update user" if user_id else "create user"
-    if _needs_confirmation(confirm):
-        return _confirmation_required("upsert_user", action, data)
-    try:
-        return _ok(await _get_client().upsert_user(data))
-    except Exception as e:
-        return _error("upsert_user", e)
+    return await _change("upsert_user", action, data, "upsert_user", [data], warnings)
 
 
 @app.tool()
-async def delete_user(user_id: str, confirm: bool = False) -> ToolResult:
+async def delete_user(user_id: str) -> ToolResult:
     """Delete a user by ID. The user must be Disabled first.
     Only Owner or FullAdministrator roles can delete users.
+    Returns a change_id; nothing changes until apply_change.
 
     Args:
         user_id: UUID of the user to delete.
-        confirm: Set to true to execute the deletion.
     """
-    if _needs_confirmation(confirm):
-        return _confirmation_required(
-            "delete_user", "delete user", {"user_id": user_id}
-        )
-    try:
-        return _ok(await _get_client().delete_user(user_id))
-    except Exception as e:
-        return _error("delete_user", e)
-
-
-# -- User Group Writes -------------------------------------------------
-
-
-@app.tool()
-async def upsert_user_group(
-    name: str,
-    group_id: str | None = None,
-    description: str | None = None,
-    confirm: bool = False,
-) -> ToolResult:
-    """Create or update a user group. User groups are referenced in policy source
-    predicates to control access by group membership.
-
-    Args:
-        name: Human-readable group name.
-        group_id: UUID to update an existing group; omit to create a new one.
-        description: Optional group description.
-        confirm: Set to true to execute.
-    """
-    data: dict[str, Any] = {"name": name}
-    if group_id:
-        data["id"] = group_id
-    if description:
-        data["description"] = description
-
-    action = "update user group" if group_id else "create user group"
-    if _needs_confirmation(confirm):
-        return _confirmation_required("upsert_user_group", action, data)
-    try:
-        return _ok(await _get_client().upsert_user_group(data))
-    except Exception as e:
-        return _error("upsert_user_group", e)
-
-
-@app.tool()
-async def add_users_to_group(
-    group_id: str, user_ids: list[str], confirm: bool = False
-) -> ToolResult:
-    """Add users to a user group by their UUIDs.
-
-    Args:
-        group_id: The group to add users to.
-        user_ids: List of user UUIDs to add.
-        confirm: Set to true to execute.
-    """
-    if _needs_confirmation(confirm):
-        return _confirmation_required(
-            "add_users_to_group",
-            "add users to group",
-            {"group_id": group_id, "user_ids": user_ids},
-        )
-    try:
-        users = [{"id": uid} for uid in user_ids]
-        return _ok(await _get_client().add_users_to_group(group_id, users))
-    except Exception as e:
-        return _error("add_users_to_group", e)
-
-
-@app.tool()
-async def remove_users_from_group(
-    group_id: str, user_ids: list[str], confirm: bool = False
-) -> ToolResult:
-    """Remove users from a user group.
-
-    Args:
-        group_id: The group to remove users from.
-        user_ids: List of user UUIDs to remove.
-        confirm: Set to true to execute.
-    """
-    if _needs_confirmation(confirm):
-        return _confirmation_required(
-            "remove_users_from_group",
-            "remove users from group",
-            {"group_id": group_id, "user_ids": user_ids},
-        )
-    try:
-        users = [{"id": uid} for uid in user_ids]
-        return _ok(await _get_client().remove_users_from_group(group_id, users))
-    except Exception as e:
-        return _error("remove_users_from_group", e)
-
-
-@app.tool()
-async def delete_user_group(group_id: str, confirm: bool = False) -> ToolResult:
-    """Delete a user group. Any policies referencing this group will need to be updated.
-
-    Args:
-        group_id: UUID of the group to delete.
-        confirm: Set to true to execute.
-    """
-    if _needs_confirmation(confirm):
-        return _confirmation_required(
-            "delete_user_group", "delete user group", {"group_id": group_id}
-        )
-    try:
-        return _ok(await _get_client().delete_user_group(group_id))
-    except Exception as e:
-        return _error("delete_user_group", e)
+    return await _change("delete_user", "delete user", {"user_id": user_id}, "delete_user", [user_id])
 
 
 # -- Device Writes -----------------------------------------------------
+# Approving or rejecting a device: propose_change with
+# {"kind": "device", "op": "set_state", ...}.
 
 
 @app.tool()
-async def change_device_state(
-    device_ids: list[str], state: str, confirm: bool = False
-) -> ToolResult:
-    """Approve or reject one or more devices. This is the primary way to onboard
-    or block devices.
-
-    Args:
-        device_ids: List of device UUIDs to change.
-        state: Target state — 'accepted' to approve, 'rejected' to block.
-        confirm: Set to true to execute.
-    """
-    if state not in ("accepted", "rejected", "pending"):
-        return _error(
-            "change_device_state",
-            ValueError(f"state must be accepted, rejected, or pending; got '{state}'"),
-        )
-    devices = [{"id": did, "state": state} for did in device_ids]
-    if _needs_confirmation(confirm):
-        return _confirmation_required(
-            "change_device_state",
-            f"set {len(devices)} device(s) to '{state}'",
-            {"devices": devices},
-        )
-    try:
-        return _ok(await _get_client().change_device_state(devices))
-    except Exception as e:
-        return _error("change_device_state", e)
-
-
-@app.tool()
-async def delete_device(device_id: str, confirm: bool = False) -> ToolResult:
+async def delete_device(device_id: str) -> ToolResult:
     """Delete a rejected device for cleanup after decommissioning.
     The device must be in 'rejected' state first.
+    Returns a change_id; nothing changes until apply_change.
 
     Args:
         device_id: UUID of the device to delete.
-        confirm: Set to true to execute.
     """
-    if _needs_confirmation(confirm):
-        return _confirmation_required(
-            "delete_device", "delete device", {"device_id": device_id}
-        )
     try:
-        return _ok(await _get_client().delete_device(device_id))
+        await _refuse_controller(device_id)
     except Exception as e:
         return _error("delete_device", e)
+    return await _change("delete_device", "delete device", {"device_id": device_id}, "delete_device", [device_id])
 
 
 @app.tool()
-async def assign_device(
-    device_id: str, user_id: str | None = None, confirm: bool = False
-) -> ToolResult:
+async def assign_device(device_id: str, user_id: str | None = None) -> ToolResult:
     """Assign or reassign a device to a user. This normally happens at authentication
-    time, but admins can override it here.
+    time, but admins can override it here. Controllers are refused.
+    Returns a change_id; nothing changes until apply_change.
 
     Args:
         device_id: The device to assign.
         user_id: The user UUID to assign to. Omit to unassign.
-        confirm: Set to true to execute.
     """
-    if _needs_confirmation(confirm):
-        return _confirmation_required(
-            "assign_device",
-            "assign device to user",
-            {"device_id": device_id, "user_id": user_id},
-        )
     try:
-        return _ok(await _get_client().assign_device(device_id, user_id))
+        await _refuse_controller(device_id)
     except Exception as e:
         return _error("assign_device", e)
+    return await _change(
+        "assign_device",
+        "assign device to user" if user_id else "unassign device",
+        {"device_id": device_id, "user_id": user_id},
+        "assign_device",
+        [device_id, user_id],
+    )
 
 
 @app.tool()
-async def update_auth_decisions(
-    decisions: list[dict], confirm: bool = False
-) -> ToolResult:
+async def update_auth_decisions(decisions: list[dict]) -> ToolResult:
     """Create or update device auth decisions (pre-approve or pre-reject by serial number).
     Each decision needs: serial (string), enforce_state ('accepted'/'rejected'/'retain').
 
     Use this for MDM integration — approve devices by serial before they check in.
+    Returns a change_id; nothing changes until apply_change.
 
     Args:
         decisions: List of {serial, enforce_state} dicts. Optionally include device_id.
-        confirm: Set to true to execute.
     """
-    if _needs_confirmation(confirm):
-        return _confirmation_required(
-            "update_auth_decisions",
-            f"upsert {len(decisions)} auth decision(s)",
-            {"decisions": decisions},
-        )
-    try:
-        return _ok(await _get_client().update_auth_decisions(decisions))
-    except Exception as e:
-        return _error("update_auth_decisions", e)
+    return await _change(
+        "update_auth_decisions",
+        f"upsert {len(decisions)} auth decision(s)",
+        {"decisions": decisions},
+        "update_auth_decisions",
+        [decisions],
+    )
 
 
 # -- Device Group Writes -----------------------------------------------
@@ -987,16 +840,15 @@ async def upsert_device_group(
     name: str,
     group_id: str | None = None,
     description: str | None = None,
-    confirm: bool = False,
 ) -> ToolResult:
     """Create or update a device group. Device groups are used in policy source
     predicates to control access by device membership.
+    Returns a change_id; nothing changes until apply_change.
 
     Args:
         name: Human-readable group name.
         group_id: UUID to update an existing group; omit to create.
         description: Optional group description.
-        confirm: Set to true to execute.
     """
     data: dict[str, Any] = {"name": name}
     if group_id:
@@ -1005,271 +857,56 @@ async def upsert_device_group(
         data["description"] = description
 
     action = "update device group" if group_id else "create device group"
-    if _needs_confirmation(confirm):
-        return _confirmation_required("upsert_device_group", action, data)
-    try:
-        return _ok(await _get_client().upsert_device_group(data))
-    except Exception as e:
-        return _error("upsert_device_group", e)
+    return await _change("upsert_device_group", action, data, "upsert_device_group", [data])
 
 
 @app.tool()
-async def add_devices_to_group(
-    group_id: str, device_ids: list[str], confirm: bool = False
-) -> ToolResult:
+async def add_devices_to_group(group_id: str, device_ids: list[str]) -> ToolResult:
     """Add devices to a device group.
+    Returns a change_id; nothing changes until apply_change.
 
     Args:
         group_id: The group to add devices to.
         device_ids: List of device UUIDs to add.
-        confirm: Set to true to execute.
     """
-    if _needs_confirmation(confirm):
-        return _confirmation_required(
-            "add_devices_to_group",
-            "add devices to group",
-            {"group_id": group_id, "device_ids": device_ids},
-        )
-    try:
-        return _ok(
-            await _get_client().add_devices_to_group(group_id, device_ids)
-        )
-    except Exception as e:
-        return _error("add_devices_to_group", e)
+    return await _change(
+        "add_devices_to_group",
+        "add devices to group",
+        {"group_id": group_id, "device_ids": device_ids},
+        "add_devices_to_group",
+        [group_id, device_ids],
+    )
 
 
 @app.tool()
-async def remove_devices_from_group(
-    group_id: str, device_ids: list[str], confirm: bool = False
-) -> ToolResult:
+async def remove_devices_from_group(group_id: str, device_ids: list[str]) -> ToolResult:
     """Remove devices from a device group.
+    Returns a change_id; nothing changes until apply_change.
 
     Args:
         group_id: The group to remove devices from.
         device_ids: List of device UUIDs to remove.
-        confirm: Set to true to execute.
     """
-    if _needs_confirmation(confirm):
-        return _confirmation_required(
-            "remove_devices_from_group",
-            "remove devices from group",
-            {"group_id": group_id, "device_ids": device_ids},
-        )
-    try:
-        return _ok(
-            await _get_client().remove_devices_from_group(group_id, device_ids)
-        )
-    except Exception as e:
-        return _error("remove_devices_from_group", e)
+    return await _change(
+        "remove_devices_from_group",
+        "remove devices from group",
+        {"group_id": group_id, "device_ids": device_ids},
+        "remove_devices_from_group",
+        [group_id, device_ids],
+    )
 
 
 @app.tool()
-async def delete_device_group(group_id: str, confirm: bool = False) -> ToolResult:
+async def delete_device_group(group_id: str) -> ToolResult:
     """Delete a device group. Policies referencing this group will need to be updated.
+    Returns a change_id; nothing changes until apply_change.
 
     Args:
         group_id: UUID of the group to delete.
-        confirm: Set to true to execute.
     """
-    if _needs_confirmation(confirm):
-        return _confirmation_required(
-            "delete_device_group", "delete device group", {"group_id": group_id}
-        )
-    try:
-        return _ok(await _get_client().delete_device_group(group_id))
-    except Exception as e:
-        return _error("delete_device_group", e)
-
-
-# -- Policy Writes -----------------------------------------------------
-
-
-@app.tool()
-async def upsert_resource(
-    name: str,
-    protocol: str,
-    location_type: str,
-    location_value: str,
-    port_start: int | None = None,
-    port_end: int | None = None,
-    ports: list[int] | None = None,
-    resource_id: str | None = None,
-    confirm: bool = False,
-) -> ToolResult:
-    """Create or update a network resource. Resources define what can be accessed.
-
-    Args:
-        name: Human-readable resource name (e.g., "Production DB").
-        protocol: One of: all, tcp, udp, http, https, icmp4, icmp6.
-        location_type: One of: ip, cidr, dns, collection.
-            - ip: a single IP (e.g. "192.0.2.1")
-            - cidr: a CIDR range (e.g. "10.0.0.0/8")
-            - dns: a domain name (e.g. "db.internal.example.com")
-            - collection: a collection UUID
-        location_value: The value matching the location type.
-        port_start: Start of port range (inclusive). Use with port_end for a range.
-        port_end: End of port range (inclusive). Use with port_start.
-        ports: List of individual ports. Use instead of port_start/port_end.
-        resource_id: UUID to update existing; omit to create new.
-        confirm: Set to true to execute.
-    """
-    rid = resource_id or str(uuid.uuid4())
-    location = {"type": location_type, "value": location_value}
-
-    if port_start is not None and port_end is not None:
-        ports_obj = {"range": [port_start, port_end]}
-    elif ports:
-        ports_obj = {"collection": {"ports": ports}}
-    else:
-        ports_obj = {"range": [0, 65535]}
-
-    data = {
-        "id": rid,
-        "name": name,
-        "protocol": protocol,
-        "location": location,
-        "ports": ports_obj,
-    }
-
-    action = "update resource" if resource_id else "create resource"
-    if _needs_confirmation(confirm):
-        return _confirmation_required("upsert_resource", action, data)
-    try:
-        return _ok(await _get_client().upsert_resource(data))
-    except Exception as e:
-        return _error("upsert_resource", e)
-
-
-@app.tool()
-async def upsert_resource_group(
-    name: str,
-    resource_ids: list[str],
-    inherited_group_ids: list[str] | None = None,
-    group_id: str | None = None,
-    confirm: bool = False,
-) -> ToolResult:
-    """Create or update a resource group. Resource groups bundle resources together
-    and are used as the 'destination' in policies.
-
-    Args:
-        name: Human-readable group name (e.g., "Engineering Resources").
-        resource_ids: List of resource UUIDs to include directly.
-        inherited_group_ids: Other resource group UUIDs whose resources to inherit.
-        group_id: UUID to update existing; omit to create new.
-        confirm: Set to true to execute.
-    """
-    data = {
-        "id": group_id or str(uuid.uuid4()),
-        "name": name,
-        "resources": resource_ids,
-        "inherited": inherited_group_ids or [],
-    }
-    action = "update resource group" if group_id else "create resource group"
-    if _needs_confirmation(confirm):
-        return _confirmation_required("upsert_resource_group", action, data)
-    try:
-        return _ok(await _get_client().upsert_resource_group(data))
-    except Exception as e:
-        return _error("upsert_resource_group", e)
-
-
-@app.tool()
-async def upsert_policy(
-    source_predicate: str,
-    dest_group_id: str,
-    action: str,
-    source_value: str | None = None,
-    policy_id: str | None = None,
-    order: int | None = None,
-    status: str | None = None,
-    confirm: bool = False,
-) -> ToolResult:
-    """Create or update a network access policy. Policies are the core of Bowtie's
-    zero-trust model — they determine who can access what.
-
-    Args:
-        source_predicate: Who this policy matches. One of:
-            - "Always" — all accepted devices (use sparingly)
-            - "AuthenticatedUser" — any device with an authenticated user session
-            - "InUserGroup" — devices whose user is in the specified group (provide group UUID in source_value)
-            - "InDeviceGroup" — devices in the specified device group (provide group UUID in source_value)
-            - "User" — a specific user (provide user UUID in source_value)
-            - "Device" — a specific device (provide device UUID in source_value)
-            For complex logic (Or/And/Nor), pass source_predicate as a JSON string of the full Source object.
-        dest_group_id: UUID of the resource group this policy targets.
-        action: One of Accept, Reject, Drop.
-        source_value: UUID required for InUserGroup, InDeviceGroup, User, Device predicates.
-        policy_id: UUID to update existing; omit to create new.
-        order: Policy evaluation order (lower = evaluated first).
-        status: Enabled or Disabled.
-        confirm: Set to true to execute.
-    """
-    pid = policy_id or str(uuid.uuid4())
-    source_id = str(uuid.uuid4())
-
-    # Build source predicate
-    simple_predicates = {"Always", "AuthenticatedUser"}
-    value_predicates = {"InUserGroup", "InDeviceGroup", "User", "Device"}
-
-    if source_predicate in simple_predicates:
-        predicate: Any = source_predicate
-    elif source_predicate in value_predicates:
-        if not source_value:
-            return _error(
-                "upsert_policy",
-                ValueError(f"source_value is required for predicate '{source_predicate}'"),
-            )
-        predicate = {source_predicate: source_value}
-    else:
-        # Assume it's a JSON-encoded complex predicate (Or/And/Nor)
-        try:
-            predicate = json.loads(source_predicate)
-        except json.JSONDecodeError:
-            return _error(
-                "upsert_policy",
-                ValueError(
-                    f"Invalid source_predicate '{source_predicate}'. "
-                    "Use one of: Always, AuthenticatedUser, InUserGroup, InDeviceGroup, "
-                    "User, Device, or a JSON-encoded complex predicate."
-                ),
-            )
-
-    data: dict[str, Any] = {
-        "id": pid,
-        "source": {"id": source_id, "predicate": predicate},
-        "dest": dest_group_id,
-        "action": action,
-    }
-    if order is not None:
-        data["order"] = order
-    if status:
-        data["status"] = status
-
-    act = "update policy" if policy_id else "create policy"
-    if _needs_confirmation(confirm):
-        return _confirmation_required("upsert_policy", act, data)
-    try:
-        return _ok(await _get_client().upsert_policy(data))
-    except Exception as e:
-        return _error("upsert_policy", e)
-
-
-@app.tool()
-async def force_policy_refresh(confirm: bool = False) -> ToolResult:
-    """Force an immediate refresh of the policy engine on the controller.
-    Normally the engine updates on an interval; use this for testing after changes.
-
-    Args:
-        confirm: Set to true to execute.
-    """
-    if _needs_confirmation(confirm):
-        return _confirmation_required(
-            "force_policy_refresh", "force policy engine refresh", {}
-        )
-    try:
-        return _ok(await _get_client().force_policy_refresh())
-    except Exception as e:
-        return _error("force_policy_refresh", e)
+    return await _change(
+        "delete_device_group", "delete device group", {"group_id": group_id}, "delete_device_group", [group_id]
+    )
 
 
 # -- DNS Writes --------------------------------------------------------
@@ -1285,9 +922,9 @@ async def upsert_dns_config(
     is_log: bool = False,
     dns_id: str | None = None,
     include_only_site_ids: list[str] | None = None,
-    confirm: bool = False,
 ) -> ToolResult:
     """Create or update a DNS configuration for an internal domain.
+    Returns a change_id; nothing changes until apply_change.
 
     Args:
         name: The domain name (e.g., "internal.example.com").
@@ -1302,7 +939,6 @@ async def upsert_dns_config(
         is_log: Whether to log DNS queries for this domain.
         dns_id: UUID to update existing; omit to create new.
         include_only_site_ids: Limit this DNS config to specific sites (for overlapping IP space).
-        confirm: Set to true to execute.
     """
     did = dns_id or str(uuid.uuid4())
     servers = {}
@@ -1324,30 +960,18 @@ async def upsert_dns_config(
     }
 
     action = "update DNS config" if dns_id else "create DNS config"
-    if _needs_confirmation(confirm):
-        return _confirmation_required("upsert_dns_config", action, data)
-    try:
-        return _ok(await _get_client().upsert_dns_config(data))
-    except Exception as e:
-        return _error("upsert_dns_config", e)
+    return await _change("upsert_dns_config", action, data, "upsert_dns_config", [data])
 
 
 @app.tool()
-async def delete_dns_config(dns_id: str, confirm: bool = False) -> ToolResult:
+async def delete_dns_config(dns_id: str) -> ToolResult:
     """Delete a DNS configuration.
+    Returns a change_id; nothing changes until apply_change.
 
     Args:
         dns_id: UUID of the DNS config to delete.
-        confirm: Set to true to execute.
     """
-    if _needs_confirmation(confirm):
-        return _confirmation_required(
-            "delete_dns_config", "delete DNS config", {"dns_id": dns_id}
-        )
-    try:
-        return _ok(await _get_client().delete_dns_config(dns_id))
-    except Exception as e:
-        return _error("delete_dns_config", e)
+    return await _change("delete_dns_config", "delete DNS config", {"dns_id": dns_id}, "delete_dns_config", [dns_id])
 
 
 # -- Collection Writes -------------------------------------------------
@@ -1358,37 +982,28 @@ async def upsert_collection(
     name: str,
     description: str = "",
     collection_id: str | None = None,
-    confirm: bool = False,
 ) -> ToolResult:
     """Create or update a collection. Collections group network locations
     (IPs, CIDRs, DNS names) for use in resources and route exclusions.
+    Returns a change_id; nothing changes until apply_change.
 
     Args:
         name: Human-readable collection name.
         description: Optional description.
         collection_id: UUID to update existing; omit to create new.
-        confirm: Set to true to execute.
     """
     data: dict[str, Any] = {"name": name, "description": description}
     if collection_id:
         data["id"] = collection_id
 
     action = "update collection" if collection_id else "create collection"
-    if _needs_confirmation(confirm):
-        return _confirmation_required("upsert_collection", action, data)
-    try:
-        return _ok(await _get_client().upsert_collection(data))
-    except Exception as e:
-        return _error("upsert_collection", e)
+    return await _change("upsert_collection", action, data, "upsert_collection", [data])
 
 
 @app.tool()
-async def add_collection_members(
-    collection_id: str,
-    members: list[dict],
-    confirm: bool = False,
-) -> ToolResult:
+async def add_collection_members(collection_id: str, members: list[dict]) -> ToolResult:
     """Add members (network locations) to a collection.
+    Returns a change_id; nothing changes until apply_change.
 
     Each member needs: name, comment, location ({type, value}).
     Location types: ip, cidr, dns, collection.
@@ -1399,68 +1014,48 @@ async def add_collection_members(
     Args:
         collection_id: The collection to add members to.
         members: List of member objects. IDs will be auto-generated if missing.
-        confirm: Set to true to execute.
     """
     for m in members:
         if "id" not in m:
             m["id"] = str(uuid.uuid4())
-    if _needs_confirmation(confirm):
-        return _confirmation_required(
-            "add_collection_members",
-            f"add {len(members)} member(s) to collection",
-            {"collection_id": collection_id, "members": members},
-        )
-    try:
-        return _ok(
-            await _get_client().add_collection_members(collection_id, members)
-        )
-    except Exception as e:
-        return _error("add_collection_members", e)
+    return await _change(
+        "add_collection_members",
+        f"add {len(members)} member(s) to collection",
+        {"collection_id": collection_id, "members": members},
+        "add_collection_members",
+        [collection_id, members],
+    )
 
 
 @app.tool()
-async def remove_collection_members(
-    collection_id: str,
-    member_ids: list[str],
-    confirm: bool = False,
-) -> ToolResult:
+async def remove_collection_members(collection_id: str, member_ids: list[str]) -> ToolResult:
     """Remove members from a collection by their IDs.
+    Returns a change_id; nothing changes until apply_change.
 
     Args:
         collection_id: The collection to remove members from.
         member_ids: List of member UUIDs to remove.
-        confirm: Set to true to execute.
     """
-    if _needs_confirmation(confirm):
-        return _confirmation_required(
-            "remove_collection_members",
-            f"remove {len(member_ids)} member(s) from collection",
-            {"collection_id": collection_id, "member_ids": member_ids},
-        )
-    try:
-        return _ok(
-            await _get_client().remove_collection_members(collection_id, member_ids)
-        )
-    except Exception as e:
-        return _error("remove_collection_members", e)
+    return await _change(
+        "remove_collection_members",
+        f"remove {len(member_ids)} member(s) from collection",
+        {"collection_id": collection_id, "member_ids": member_ids},
+        "remove_collection_members",
+        [collection_id, member_ids],
+    )
 
 
 @app.tool()
-async def delete_collection(collection_id: str, confirm: bool = False) -> ToolResult:
+async def delete_collection(collection_id: str) -> ToolResult:
     """Delete a collection. Resources referencing it will need to be updated.
+    Returns a change_id; nothing changes until apply_change.
 
     Args:
         collection_id: UUID of the collection to delete.
-        confirm: Set to true to execute.
     """
-    if _needs_confirmation(confirm):
-        return _confirmation_required(
-            "delete_collection", "delete collection", {"collection_id": collection_id}
-        )
-    try:
-        return _ok(await _get_client().delete_collection(collection_id))
-    except Exception as e:
-        return _error("delete_collection", e)
+    return await _change(
+        "delete_collection", "delete collection", {"collection_id": collection_id}, "delete_collection", [collection_id]
+    )
 
 
 # -- DNS Block List Writes ---------------------------------------------
@@ -1473,9 +1068,9 @@ async def upsert_dns_block_list(
     contents: str | None = None,
     block_list_id: str | None = None,
     override_to_allow: str | None = None,
-    confirm: bool = False,
 ) -> ToolResult:
     """Create or update a DNS block list.
+    Returns a change_id; nothing changes until apply_change.
 
     Args:
         name: Block list name.
@@ -1483,7 +1078,6 @@ async def upsert_dns_block_list(
         contents: Inline block list content (domain list). Use instead of upstream.
         block_list_id: UUID to update existing; omit to create new.
         override_to_allow: Domains to allow even if on the list.
-        confirm: Set to true to execute.
     """
     data: dict[str, Any] = {"name": name}
     if block_list_id:
@@ -1496,98 +1090,65 @@ async def upsert_dns_block_list(
         data["override_to_allow"] = override_to_allow
 
     action = "update DNS block list" if block_list_id else "create DNS block list"
-    if _needs_confirmation(confirm):
-        return _confirmation_required("upsert_dns_block_list", action, data)
-    try:
-        return _ok(await _get_client().upsert_dns_block_list(data))
-    except Exception as e:
-        return _error("upsert_dns_block_list", e)
+    return await _change("upsert_dns_block_list", action, data, "upsert_dns_block_list", [data])
 
 
 @app.tool()
-async def delete_dns_block_list(
-    block_list_id: str, confirm: bool = False
-) -> ToolResult:
+async def delete_dns_block_list(block_list_id: str) -> ToolResult:
     """Delete a DNS block list.
+    Returns a change_id; nothing changes until apply_change.
 
     Args:
         block_list_id: UUID of the block list to delete.
-        confirm: Set to true to execute.
     """
-    if _needs_confirmation(confirm):
-        return _confirmation_required(
-            "delete_dns_block_list",
-            "delete DNS block list",
-            {"block_list_id": block_list_id},
-        )
-    try:
-        return _ok(await _get_client().delete_dns_block_list(block_list_id))
-    except Exception as e:
-        return _error("delete_dns_block_list", e)
+    return await _change(
+        "delete_dns_block_list",
+        "delete DNS block list",
+        {"block_list_id": block_list_id},
+        "delete_dns_block_list",
+        [block_list_id],
+    )
 
 
 # -- Threat Category Writes --------------------------------------------
 
 
 @app.tool()
-async def toggle_threat_category(
-    source_path: str, enabled: bool, confirm: bool = False
-) -> ToolResult:
+async def toggle_threat_category(source_path: str, enabled: bool) -> ToolResult:
     """Enable or disable a threat intelligence category by its source_path
     (e.g., "malware/callhome", "illegal/phishing").
+    Returns a change_id; nothing changes until apply_change.
 
     Args:
         source_path: The category identifier (from list_threat_categories).
         enabled: True to enable blocking, False to disable.
-        confirm: Set to true to execute.
     """
-    if _needs_confirmation(confirm):
-        return _confirmation_required(
-            "toggle_threat_category",
-            f"{'enable' if enabled else 'disable'} threat category '{source_path}'",
-            {"source_path": source_path, "enabled": enabled},
-        )
-    try:
-        return _ok(
-            await _get_client().toggle_threat_category(source_path, enabled)
-        )
-    except Exception as e:
-        return _error("toggle_threat_category", e)
+    return await _change(
+        "toggle_threat_category",
+        f"{'enable' if enabled else 'disable'} threat category '{source_path}'",
+        {"source_path": source_path, "enabled": enabled},
+        "toggle_threat_category",
+        [source_path, enabled],
+    )
 
 
 @app.tool()
-async def activate_threat_intel(confirm: bool = False) -> ToolResult:
+async def activate_threat_intel() -> ToolResult:
     """Activate Bowtie Threat Intel. Creates category entities, enables the feed,
     and kicks off a background sync.
-
-    Args:
-        confirm: Set to true to execute.
+    Returns a change_id; nothing changes until apply_change.
     """
-    if _needs_confirmation(confirm):
-        return _confirmation_required(
-            "activate_threat_intel", "activate threat intelligence", {}
-        )
-    try:
-        return _ok(await _get_client().activate_threat_intel())
-    except Exception as e:
-        return _error("activate_threat_intel", e)
+    return await _change("activate_threat_intel", "activate threat intelligence", {}, "activate_threat_intel", [])
 
 
 @app.tool()
-async def deactivate_threat_intel(confirm: bool = False) -> ToolResult:
+async def deactivate_threat_intel() -> ToolResult:
     """Deactivate Bowtie Threat Intel.
-
-    Args:
-        confirm: Set to true to execute.
+    Returns a change_id; nothing changes until apply_change.
     """
-    if _needs_confirmation(confirm):
-        return _confirmation_required(
-            "deactivate_threat_intel", "deactivate threat intelligence", {}
-        )
-    try:
-        return _ok(await _get_client().deactivate_threat_intel())
-    except Exception as e:
-        return _error("deactivate_threat_intel", e)
+    return await _change(
+        "deactivate_threat_intel", "deactivate threat intelligence", {}, "deactivate_threat_intel", []
+    )
 
 
 # -- Route Exclusion Writes --------------------------------------------
@@ -1598,50 +1159,39 @@ async def upsert_route_exclusion(
     name: str,
     collection_id: str,
     exclusion_id: str | None = None,
-    confirm: bool = False,
 ) -> ToolResult:
     """Create or update a route exclusion. Route exclusions define CIDRs
     (via a collection) that bypass the Bowtie tunnel.
+    Returns a change_id; nothing changes until apply_change.
 
     Args:
         name: Human-readable name for the exclusion.
         collection_id: Collection containing the CIDRs to exclude.
         exclusion_id: UUID to update existing; omit to create new.
-        confirm: Set to true to execute.
     """
     data: dict[str, Any] = {"name": name, "collection-id": collection_id}
     if exclusion_id:
         data["id"] = exclusion_id
 
     action = "update route exclusion" if exclusion_id else "create route exclusion"
-    if _needs_confirmation(confirm):
-        return _confirmation_required("upsert_route_exclusion", action, data)
-    try:
-        return _ok(await _get_client().upsert_route_exclusion(data))
-    except Exception as e:
-        return _error("upsert_route_exclusion", e)
+    return await _change("upsert_route_exclusion", action, data, "upsert_route_exclusion", [data])
 
 
 @app.tool()
-async def delete_route_exclusion(
-    exclusion_id: str, confirm: bool = False
-) -> ToolResult:
+async def delete_route_exclusion(exclusion_id: str) -> ToolResult:
     """Delete a route exclusion.
+    Returns a change_id; nothing changes until apply_change.
 
     Args:
         exclusion_id: UUID of the route exclusion to delete.
-        confirm: Set to true to execute.
     """
-    if _needs_confirmation(confirm):
-        return _confirmation_required(
-            "delete_route_exclusion",
-            "delete route exclusion",
-            {"exclusion_id": exclusion_id},
-        )
-    try:
-        return _ok(await _get_client().delete_route_exclusion(exclusion_id))
-    except Exception as e:
-        return _error("delete_route_exclusion", e)
+    return await _change(
+        "delete_route_exclusion",
+        "delete route exclusion",
+        {"exclusion_id": exclusion_id},
+        "delete_route_exclusion",
+        [exclusion_id],
+    )
 
 
 # ======================================================================
@@ -1657,18 +1207,19 @@ def onboard_team(team_name: str, resource_descriptions: str, access_action: str 
 
 Follow these steps using the available tools:
 
-1. **Create a user group** called "{team_name}" using upsert_user_group.
-2. **Create resources** for each item described below using upsert_resource:
-   {resource_descriptions}
-3. **Create a resource group** called "{team_name} Resources" containing all the resources from step 2, using upsert_resource_group.
-4. **Create a policy** using upsert_policy with:
-   - source_predicate: "InUserGroup"
-   - source_value: the user group ID from step 1
-   - dest_group_id: the resource group ID from step 3
-   - action: "{access_action}"
-5. **Summarize** what was created and remind the admin to add users to the group.
+Build one propose_change call whose list of changes contains:
 
-For each write operation, call with confirm=false first to preview, then confirm=true to execute.
+1. A **user group** called "{team_name}" ({{"kind": "user_group", "op": "upsert", ...}}).
+   Ask who belongs in it and pass their emails as "members".
+2. A **resource** for each item described below ({{"kind": "resource", "op": "upsert", ...}}):
+   {resource_descriptions}
+3. A **resource group** called "{team_name} Resources" listing those resources by name.
+4. A **policy** with "who": {{"user_group": "{team_name}"}}, "to": "{team_name} Resources",
+   "action": "{access_action}".
+
+propose_change changes nothing. Show the admin exactly what it says it would do, with any
+warnings. Only after they agree, call apply_change with the change_id, then summarize what
+was created.
 """
 
 
@@ -1677,8 +1228,9 @@ def audit_policies() -> str:
     """Audit all policies, resources, and resource groups for security issues."""
     return """You are auditing the Bowtie network policy configuration.
 
-1. Call get_policy to retrieve the full policy document.
-2. Call list_user_groups and list_devices (or device groups if available) for context.
+1. Call list_rules for the rules in the order they are checked, in plain words, and
+   get_policy if you need the raw policy document.
+2. Call list_people and list_devices (or device groups if available) for context.
 3. Analyze each policy for potential issues:
    - Policies using "Always" source predicate (matches all devices) — flag as overly permissive
    - Policies with "Accept" action on broad CIDRs (e.g., 0.0.0.0/0, 10.0.0.0/8) — flag for review
@@ -1697,12 +1249,13 @@ def troubleshoot_access(target: str, user_or_device_id: str | None = None) -> st
 
 Follow these diagnostic steps:
 
-1. **Identify the device/user**: If a user or device ID was given, call get_device or get_user.
-   Check the device state (must be 'accepted') and that a user is assigned.
-2. **Check policies**: Call get_policy. Find policies whose destination resources match
-   the target "{target}" (check resource locations for IP/CIDR/DNS matches).
-3. **Check source matching**: For each matching policy, check if the user/device would
-   match the source predicate. Check group memberships if needed.
+1. **Ask the controller**: Call check_access with who ({{"user": email}}, {{"user_group": name}}
+   or {{"device": name or id}}), the destination "{target}", and the protocol and port if known.
+   It answers with the controller's own verdict per device and the rule that decided it.
+2. **Identify the device/user**: Call list_devices and check the device state (must be
+   'accepted') and that a user is assigned. Use get_device for full details.
+3. **Check policies**: Call list_rules. Find rules whose destination covers "{target}",
+   and check whether the user/device matches who each rule is for.
 4. **Check DNS**: Call list_dns_configs to see if the target domain is configured.
    Check resolver strategy (overlay vs exclusive vs drop).
 5. **Summarize**: Explain the access decision — which policy matched (or didn't),
@@ -1715,16 +1268,17 @@ def review_pending_devices() -> str:
     """Review and batch approve or reject pending devices."""
     return """You are reviewing devices pending approval in Bowtie.
 
-1. Call list_devices with state="pending" to get all pending devices.
+1. Call list_devices with state_filter="pending" to get all pending devices.
 2. For each pending device, show:
    - Device name, OS, type
    - Serial number (if available)
    - Assigned user (if any)
    - Last seen / reported public IP
 3. Present the list as a table and ask the admin which devices to approve or reject.
-4. Use change_device_state to batch-process the decisions.
-   Call with confirm=false first to preview, then confirm=true to execute.
-5. After processing, show a summary of what changed.
+4. Put the decisions in one propose_change call, one
+   {"kind": "device", "op": "set_state", "device": ..., "state": "accepted" | "rejected"}
+   per device. It changes nothing; show the admin what it would do.
+5. After the admin agrees, call apply_change with the change_id and show a summary of what changed.
 """
 
 
@@ -1752,7 +1306,7 @@ Follow these steps:
 
 3. **Pull current policies**: Call get_policy to get the full policy document (resources, resource groups, policies).
 
-4. **Pull group context**: Call list_user_groups and list_devices (or specific device groups) to understand the organizational structure.
+4. **Pull group context**: Call list_people and list_devices (or specific device groups) to understand the organizational structure.
 
 5. **Analyze dropped traffic** (most actionable):
    - Look at top_dropped_flows — these are destinations that devices are trying to reach but being denied.
@@ -1775,7 +1329,11 @@ Follow these steps:
    For each recommendation, include:
    - What the traffic data shows (specific flows, counts, devices involved)
    - The specific policy change to make (source predicate, destination, action)
-   - How to implement it using the available tools (upsert_resource, upsert_resource_group, upsert_policy)
+   - How to implement it as a propose_change request (resource, resource_group and policy changes)
 
-8. **Ask the admin** which recommendations they'd like to implement, then execute using the write tools with the confirmation pattern.
+8. **Ask the admin** which recommendations they'd like to implement. Put those in one propose_change call, show what it would do, and call apply_change only after they agree.
 """
+
+
+# Registered last so that `import bowtie_mcp.server` brings up the whole tool set.
+from bowtie_mcp import access_tools, deploy_tools  # noqa: E402, F401

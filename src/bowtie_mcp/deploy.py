@@ -1,0 +1,546 @@
+"""Plan, launch, follow and remove a controller deployment.
+
+A deployment moves through phases, and every call picks up where the last one
+stopped, so a failed or interrupted step can simply be run again:
+
+    own domain:     planned -> awaiting_dns -> booting -> ready
+    bowtie.direct:  planned -> wizard_key -> wizard_name -> wizard_dns
+                            -> wizard_admin -> booting -> ready
+"""
+
+from __future__ import annotations
+
+import re
+import socket
+import time
+
+import httpx
+
+from . import aws, bootstrap, cloudinit, gcp, state, wizard
+from .controller import Controller, ControllerError
+from .wizard import WizardError
+
+HOSTNAME_RE = re.compile(r"^(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+CLOUDS = {"aws": "AWS", "gcp": "Google Cloud"}
+CLOUD_ERRORS = (aws.AwsError, gcp.GcpError)
+
+
+class DeployError(Exception):
+    pass
+
+
+def _provider(cloud: str):
+    """The module that knows one cloud. Looked up at call time so tests can
+    stand in for it."""
+    if cloud not in CLOUDS:
+        raise DeployError('cloud must be "aws" or "gcp".')
+    return aws if cloud == "aws" else gcp
+
+
+def _connect(dep: dict):
+    cloud = _provider(dep["cloud"])
+    return cloud, cloud.connect(dep["region"], dep.get("cloud_account"))
+
+
+def controller_for(name: str) -> Controller:
+    dep = state.load(name)
+    password = state.get_secret(name, "admin_password")
+    if not dep.get("hostname") or not password:
+        raise DeployError(f"Deployment '{name}' has no controller sign-in stored yet.")
+    return Controller(dep["hostname"], dep["admin_email"], password)
+
+
+# -- plan ----------------------------------------------------------------------
+
+
+def prerequisites(cloud_name: str, region: str | None = None, cloud_account: str | None = None) -> dict:
+    cloud = _provider(cloud_name)
+    ctx = cloud.connect(region, cloud_account)
+    who = cloud.identity(ctx)
+    return {
+        "cloud": CLOUDS[cloud_name],
+        "account": who["account"],
+        "signed_in_as": who["signed_in_as"],
+        "region": who["region"],
+        "latest_controller_version": cloud.latest_image(ctx)["version"],
+        "default_network": cloud.network(ctx),
+        "note": (
+            f"If the controller's hostname is in a {cloud.DNS_SERVICE} zone in this account, its DNS "
+            "record is created automatically. Any other hostname works too; the user is asked to "
+            "add one DNS record."
+        ),
+    }
+
+
+def plan(
+    name: str,
+    cloud_name: str,
+    admin_email: str,
+    hostname: str | None = None,
+    region: str | None = None,
+    instance_type: str | None = None,
+    subnet: str | None = None,
+    cloud_account: str | None = None,
+    telemetry: bool = False,
+    starter_access: bool = True,
+    bowtie_direct: bool = False,
+    org_name: str | None = None,
+) -> dict:
+    state.check_name(name)
+    cloud = _provider(cloud_name)
+    if not EMAIL_RE.match(admin_email or ""):
+        raise DeployError("admin_email must be an email address; it becomes the first admin's sign-in.")
+    if bowtie_direct:
+        if hostname:
+            raise DeployError("Give either a hostname in the user's own domain or bowtie_direct, not both.")
+        if not wizard.ORG_NAME_RE.match(org_name or ""):
+            raise DeployError(
+                "bowtie_direct needs org_name: 3 to 45 letters, digits, spaces or dashes. "
+                "It becomes part of the controller's public hostname."
+            )
+    else:
+        if not hostname:
+            raise DeployError(
+                "Give the hostname the controller should answer on, such as bowtie.example.com, "
+                "in a domain the user controls. If they have no domain to use, offer bowtie_direct."
+            )
+        hostname = hostname.strip().rstrip(".").lower()
+        if not HOSTNAME_RE.match(hostname):
+            raise DeployError(f"'{hostname}' is not a valid DNS hostname.")
+    if state.exists(name) and state.load(name).get("phase") != "planned":
+        raise DeployError(
+            f"A deployment named '{name}' already exists. Pick another name, or remove it first."
+        )
+
+    ctx = cloud.connect(region, cloud_account)
+    who = cloud.identity(ctx)
+    zone = None if bowtie_direct else cloud.find_zone(ctx, hostname)
+    dep = {
+        "name": name,
+        "cloud": cloud_name,
+        "phase": "planned",
+        "region": who["region"],
+        "cloud_account": cloud_account,
+        "account": who["account"],
+        "hostname": None if bowtie_direct else hostname,
+        "naming": "bowtie_direct" if bowtie_direct else "own_domain",
+        "org_name": org_name or None,
+        "admin_email": admin_email,
+        "image": cloud.latest_image(ctx),
+        "network": cloud.network(ctx, subnet),
+        "instance_type": instance_type or cloud.DEFAULT_TYPE,
+        "dns": {"hostname": hostname, "zone_id": zone["id"], "zone": zone["name"]} if zone else None,
+        "telemetry": telemetry,
+        "starter_access": starter_access,
+        "created_at": int(time.time()),
+    }
+    state.save(name, dep)
+    return _describe_plan(dep)
+
+
+def _describe_plan(dep: dict) -> dict:
+    cloud = _provider(dep["cloud"])
+    if dep["naming"] == "bowtie_direct":
+        slug = dep["org_name"].lower().replace(" ", "-")
+        dns = (
+            f"No DNS work on your side: Bowtie assigns a name of the form "
+            f"bt0.{slug}-NNNN.bowtie.direct and the controller gets its own certificate for it. "
+            "This usually takes about five minutes. Bowtie's service creating the name is the "
+            "part that varies, from under a minute to about 20 minutes."
+        )
+    elif dep["dns"]:
+        dns = (
+            f"An A record for {dep['hostname']} is created in your {cloud.DNS_SERVICE} zone "
+            f"{dep['dns']['zone']}."
+        )
+    else:
+        dns = (
+            f"{dep['hostname']} is not in a {cloud.DNS_SERVICE} zone in this account. After the "
+            "address is reserved you will be asked to add one A record wherever that domain is "
+            "hosted; the controller starts once the record resolves."
+        )
+    return {
+        "deployment": dep["name"],
+        "nothing_created_yet": True,
+        "will_create": cloud.plan_lines(dep) + [dns],
+        "cloud": CLOUDS[dep["cloud"]],
+        "account": dep["account"],
+        "estimated_cost": cloud.estimate(dep["instance_type"]),
+        "first_admin": dep["admin_email"],
+        "after_boot": _after_boot(dep),
+        "what_bowtie_receives": _disclosure(dep),
+        "next": f"Show this plan to the user. When they agree, call apply_deployment('{dep['name']}').",
+    }
+
+
+def _after_boot(dep: dict) -> list[str]:
+    steps = []
+    if not dep["telemetry"]:
+        steps.append("Usage telemetry to Bowtie is switched off.")
+    if dep["naming"] != "bowtie_direct":
+        steps.append(
+            "The defaults the setup wizard would have created are added: private addresses for "
+            "devices and a DNS entry for the controller's domain."
+        )
+    if dep["starter_access"]:
+        steps.append(
+            f"A starter rule lets {dep['admin_email']} reach the instance's network "
+            f"({dep['network']['cidr']}) through the controller. Nothing else is allowed."
+        )
+        if dep["naming"] == "bowtie_direct":
+            steps.append(
+                "The setup wizard's own default rule, which lets every approved device reach "
+                "everything, is switched off (not deleted)."
+            )
+    elif dep["naming"] == "bowtie_direct":
+        steps.append(
+            "The setup wizard's default rule stays as shipped: every approved device can reach everything."
+        )
+    return steps
+
+
+def _disclosure(dep: dict) -> list[str]:
+    lines = [
+        "These tools send nothing to Bowtie. The image is looked up in your own cloud account.",
+        "The controller makes its normal licence check with Bowtie from first boot: organization "
+        "name, domain and the controller's address.",
+    ]
+    if dep["naming"] == "bowtie_direct":
+        lines.append(
+            "Because you chose a bowtie.direct name, the controller also sends Bowtie its hostname, "
+            "public IP address and organization name so the DNS record can be created, and asks a "
+            "third-party service (api.ipify.org) for its own public address. Using your own domain "
+            "avoids both."
+        )
+        lines.append(
+            "With this option the first setup steps go to the controller's bare address: a "
+            "one-time setup cookie and the organization name. They are encrypted when the "
+            "controller offers the temporary certificate it prints on its console; otherwise they "
+            "go in the clear, as they do in the browser setup wizard. Afterwards the status says "
+            "which it was. The admin password is only sent once the controller has "
+            "a trusted certificate. On an untrusted network, prefer your own domain."
+        )
+    if dep["telemetry"]:
+        lines.append("Usage telemetry (counts and version, no traffic content) stays on, as you asked.")
+    else:
+        lines.append(
+            "Usage telemetry is on by default in the image and is switched off as the first step "
+            "after boot; one report may be sent before that."
+        )
+    return lines
+
+
+# -- apply and follow ------------------------------------------------------------
+
+
+def apply(name: str) -> dict:
+    dep = state.load(name)
+    if dep["phase"] == "ready":
+        return status(name)
+    cloud, ctx = _connect(dep)
+
+    if "firewall" not in dep:
+        dep["firewall"] = cloud.ensure_firewall(ctx, name, dep["network"])
+        state.save(name, dep)
+    if "address" not in dep:
+        dep["address"] = cloud.ensure_address(ctx, name)
+        state.save(name, dep)
+    if not state.get_secret(name, "admin_password"):
+        state.set_secret(name, "admin_password", cloudinit.new_password())
+
+    if dep["naming"] == "bowtie_direct":
+        if dep["phase"] == "planned":
+            _launch(name, dep, cloudinit.wizard(), "wizard_key")
+        return status(name)
+
+    if dep["dns"] and not dep["dns"].get("created"):
+        cloud.upsert_record(ctx, dep["dns"]["zone_id"], dep["hostname"], dep["address"]["ip"])
+        dep["dns"]["created"] = True
+    if dep["phase"] == "planned":
+        dep["phase"] = "awaiting_dns"
+    state.save(name, dep)
+    return status(name)
+
+
+def _resolves_to(hostname: str, ip: str) -> bool:
+    try:
+        found = {info[4][0] for info in socket.getaddrinfo(hostname, 443, socket.AF_INET)}
+    except OSError:
+        return False
+    return found == {ip}
+
+
+def _launch(name: str, dep: dict, user_data: str | None = None, phase: str = "booting") -> None:
+    if user_data is None:
+        password = state.get_secret(name, "admin_password")
+        user_data = cloudinit.unattended(
+            dep["hostname"], dep["admin_email"], cloudinit.hash_password(password)
+        )
+    cloud, ctx = _connect(dep)
+    dep["instance_id"] = cloud.launch(
+        ctx, name, dep["image"], dep["network"], dep["firewall"], dep["address"],
+        dep["instance_type"], user_data,
+    )
+    dep["phase"] = phase
+    dep["launched_at"] = int(time.time())
+    state.save(name, dep)
+
+
+def _setup(name: str, dep: dict) -> wizard.Setup:
+    # Encrypted is tried first on every step, even after an earlier step had
+    # to fall back: the controller may start offering TLS partway through.
+    return wizard.Setup(dep["address"]["ip"], state.get_secret(name, "setup_key"), dep["wizard_pins"])
+
+
+def _note_channel(name: str, dep: dict, setup: wizard.Setup) -> None:
+    """Remember, and later report, if the controller offered no TLS on its bare address."""
+    if setup.plain and not dep.get("wizard_plain"):
+        dep["wizard_plain"] = True
+        state.save(name, dep)
+
+
+def _advance_wizard(name: str, dep: dict) -> None:
+    """One step of the bowtie.direct path. Each step can be repeated safely."""
+    phase = dep["phase"]
+    if phase == "wizard_key":
+        cloud, ctx = _connect(dep)
+        key, pins = wizard.read_console(cloud.console_output(ctx, name, dep["instance_id"]))
+        if key and pins:
+            state.set_secret(name, "setup_key", key)
+            dep["wizard_pins"] = pins
+            dep["phase"] = "wizard_name"
+            state.save(name, dep)
+
+    elif phase == "wizard_name":
+        setup = _setup(name, dep)
+        current = setup.state()
+        _note_channel(name, dep, setup)
+        seen = (current.get("hostname") or {}).get("public_ip")
+        if not seen or not current.get("network_options"):
+            return  # the controller is still finding its network; try again shortly
+        if seen != dep["address"]["ip"]:
+            raise DeployError(
+                f"The controller sees itself at {seen}, not the reserved address "
+                f"{dep['address']['ip']}. The name would be registered to the wrong address. "
+                "Remove this deployment and deploy again."
+            )
+        if not current["hostname"].get("ready_to_dns"):
+            # Sending the organization name re-rolls the random part of the
+            # name every time, so it is sent at most once.
+            if current.get("org_name") != dep["org_name"]:
+                current = setup.exchange(
+                    [{"type": "update-setup-configuration", "value": {"org_name": dep["org_name"]}}],
+                    lambda s: s.get("org_name") == dep["org_name"],
+                )
+            fqdn = wizard.fqdn_of(current)
+            if current.get("org_name") != dep["org_name"] or not fqdn.endswith(wizard.SUFFIX) or not HOSTNAME_RE.match(fqdn):
+                raise DeployError(f"The controller proposed an unusable name ({fqdn}).")
+            dep["hostname"] = fqdn
+            state.save(name, dep)  # recorded before the name is committed
+            setup.exchange([{"type": "finalize-dns"}], lambda s: s["hostname"].get("ready_to_dns"))
+        else:
+            dep["hostname"] = wizard.fqdn_of(current)
+        dep["phase"] = "wizard_dns"
+        state.save(name, dep)
+
+    elif phase == "wizard_dns":
+        setup = _setup(name, dep)
+        current = setup.state()
+        flags = current["hostname"].get("test_ok") and current.get("tls_ok")
+        if flags and setup.name_is_live(dep["hostname"]):
+            dep["phase"] = "wizard_admin"
+            state.save(name, dep)
+
+    elif phase == "wizard_admin":
+        setup = _setup(name, dep)
+        fqdn = dep["hostname"]
+        if not setup.finished(fqdn):
+            current = setup.state()
+            nic, address = wizard.first_interface(current)
+            ready = setup.exchange_on_name(
+                fqdn,
+                [{
+                    "type": "update-setup-configuration",
+                    "value": {
+                        "owners": {dep["admin_email"]: {"password": state.get_secret(name, "admin_password")}},
+                        "nic": [nic, address],
+                        "site_range": dep["network"]["cidr"],
+                    },
+                }],
+                lambda s: s.get("ready_to_initialize"),
+                want_reply="user-saved",
+            )
+            if not ready.get("ready_to_initialize"):
+                return
+            setup.commit(fqdn)
+        state.set_secret(name, "setup_key", "")
+        dep["phase"] = "booting"
+        state.save(name, dep)
+
+
+def _advance(name: str, dep: dict) -> None:
+    """Move forward one phase if the world is ready for it."""
+    if dep["phase"].startswith("wizard_"):
+        _advance_wizard(name, dep)
+    elif dep["phase"] == "awaiting_dns":
+        # With a record we created ourselves the name is already live at the
+        # authoritative servers, which is what certificate issuance checks.
+        if (dep["dns"] and dep["dns"].get("created")) or _resolves_to(
+            dep["hostname"], dep["address"]["ip"]
+        ):
+            _launch(name, dep)
+    elif dep["phase"] == "booting":
+        ctl = controller_for(name)
+        try:
+            if ctl.reachable():
+                ctl.login()
+                dep["bootstrap"] = bootstrap.run(ctl, dep)
+                dep["phase"] = "ready"
+                dep["ready_at"] = int(time.time())
+                state.save(name, dep)
+        finally:
+            ctl.close()
+
+
+def status(name: str, wait_seconds: int = 0) -> dict:
+    """Report where a deployment stands, moving it forward when possible.
+    Waits up to `wait_seconds` for the phase to change."""
+    dep = state.load(name)
+    deadline = time.monotonic() + max(0, min(wait_seconds, 50))
+    while True:
+        before = dep["phase"]
+        problem = None
+        try:
+            _advance(name, dep)
+        except (ControllerError, WizardError, DeployError, *CLOUD_ERRORS) as exc:
+            problem = str(exc)
+        except (OSError, httpx.HTTPError) as exc:
+            problem = f"Could not reach the controller yet ({type(exc).__name__}); it may still be starting."
+        dep = state.load(name)
+        if dep["phase"] == "ready" or problem or time.monotonic() >= deadline:
+            break
+        if dep["phase"] == before:
+            time.sleep(5)
+    return _describe_status(dep, problem)
+
+
+def _describe_status(dep: dict, problem: str | None = None) -> dict:
+    out: dict = {"deployment": dep["name"], "phase": dep["phase"], "hostname": dep.get("hostname")}
+    if problem:
+        out["problem"] = problem
+    phase = dep["phase"]
+    if phase == "planned":
+        out["next"] = f"Nothing exists yet. Call apply_deployment('{dep['name']}') once the user agrees."
+    elif phase == "awaiting_dns":
+        out["address"] = dep["address"]["ip"]
+        out["next"] = (
+            f"Ask the user to add this DNS record where {dep['hostname']} is hosted, then call "
+            f"deployment_status again:  {dep['hostname']}  A  {dep['address']['ip']}"
+        )
+    elif phase.startswith("wizard_"):
+        waited = int(time.time()) - dep.get("launched_at", int(time.time()))
+        out["address"] = dep["address"]["ip"]
+        out["minutes_since_launch"] = round(waited / 60, 1)
+        out["doing"] = {
+            "wizard_key": "Waiting for the new controller to print its one-time setup key on its console.",
+            "wizard_name": "Reserving the bowtie.direct name.",
+            "wizard_dns": (
+                "Waiting for Bowtie's service to create the name, then for its certificate. "
+                "Usually under a minute; it can take about 20 minutes."
+            ),
+            "wizard_admin": "Creating the admin account and finishing setup.",
+        }[phase]
+        out["next"] = "This takes several minutes in all. Call deployment_status again with wait_seconds=45."
+        if waited > 45 * 60:
+            out["hint"] = (
+                "This is taking much longer than normal, and this step reports no errors of its own. "
+                "deployment_console may show why. A failed attempt cannot be retried on the same "
+                "instance: remove the deployment and deploy again."
+            )
+    elif phase == "booting":
+        waited = int(time.time()) - dep.get("launched_at", int(time.time()))
+        out["address"] = dep["address"]["ip"]
+        out["minutes_since_launch"] = round(waited / 60, 1)
+        out["next"] = (
+            "The controller is starting and getting its certificate; this usually takes a few "
+            "minutes. Call deployment_status again with wait_seconds=45."
+        )
+        if waited > 15 * 60:
+            out["hint"] = (
+                "This is taking longer than normal. Check that the hostname resolves to the "
+                "address above from the public internet; the certificate cannot be issued otherwise."
+            )
+    elif phase == "ready":
+        out["url"] = f"https://{dep['hostname']}"
+        out["admin_email"] = dep["admin_email"]
+        out["admin_login"] = (
+            f"kept in {state.secret_store()}; the user can print it by running "
+            f"`bowtie-mcp show-login {dep['name']}` in their own terminal"
+        )
+        out["configured"] = dep.get("bootstrap", {})
+        if dep.get("wizard_plain"):
+            out["setup_channel"] = (
+                "The controller offered no TLS on its bare address for at least one setup step, so "
+                "the name was reserved over plain HTTP. The admin password went only over the "
+                "trusted certificate."
+            )
+        out["next"] = "The controller is live. install_client connects this computer to it."
+    return out
+
+
+def console_tail(name: str, lines: int = 40) -> dict:
+    """The end of the instance's serial console, for working out a stuck boot."""
+    dep = state.load(name)
+    if not dep.get("instance_id"):
+        raise DeployError(f"Deployment '{name}' has not launched an instance yet.")
+    cloud, ctx = _connect(dep)
+    text = cloud.console_output(ctx, name, dep["instance_id"])
+    return {"deployment": name, "console": text.splitlines()[-max(1, min(lines, 200)):]}
+
+
+# -- remove ----------------------------------------------------------------------
+
+
+def destroy(name: str, confirm_name: str) -> dict:
+    if confirm_name != name:
+        raise DeployError("confirm_name must repeat the deployment name exactly.")
+    dep = state.load(name)
+    if dep.get("cloud") == "existing":
+        state.delete(name)
+        return {"deployment": name, "removed": ["the stored sign-in; the controller itself was not touched"]}
+    cloud, ctx = _connect(dep)
+    removed = cloud.destroy(ctx, name, dep.get("dns"))
+    state.delete(name)
+    out = {
+        "deployment": name,
+        "removed": (removed or ["nothing was running"]) + ["this computer's record of it and the stored admin sign-in"],
+    }
+    hostname = dep.get("hostname")
+    if hostname and dep.get("naming") == "bowtie_direct":
+        out["still_there"] = (
+            f"The name {hostname} stays in Bowtie's DNS, pointing at an address you no longer hold. "
+            "Only Bowtie can remove it; ask Bowtie support if you want it gone."
+        )
+    elif hostname and dep.get("address") and not (dep.get("dns") or {}).get("created"):
+        out["still_there"] = (
+            f"The DNS record for {hostname} was added by the user, so it was left alone. It now "
+            "points at an address they no longer hold; remind them to delete it."
+        )
+    return out
+
+
+def list_all() -> list[dict]:
+    out = []
+    for name in state.list_names():
+        dep = state.load(name)
+        out.append(
+            {
+                "deployment": name,
+                "cloud": dep.get("cloud"),
+                "region": dep.get("region"),
+                "phase": dep.get("phase"),
+                "hostname": dep.get("hostname"),
+            }
+        )
+    return out

@@ -17,11 +17,14 @@ def decode_result(result: Any) -> Any:
     return result
 
 
-def test_tool_metadata_exposes_structured_result_schema():
+async def test_tool_metadata_exposes_structured_result_schema():
+    from mcp import Client
+
     from bowtie_mcp.server import app
 
-    tool = next(tool for tool in app._tool_manager.list_tools() if tool.name == "list_users")
-    result_schema = tool.output_schema["properties"]["result"]
+    async with Client(app) as client:
+        tools = {tool.name: tool for tool in (await client.list_tools()).tools}
+    result_schema = tools["list_users"].output_schema["properties"]["result"]
 
     assert any(option["type"] == "object" for option in result_schema["anyOf"])
 
@@ -34,20 +37,6 @@ class TestReadTools:
         mock_client.list_users.return_value = {"u1": {"id": "u1", "name": "Alice"}}
         result = decode_result(await list_users())
         assert "u1" in result
-
-    @pytest.mark.asyncio
-    async def test_list_devices_with_state_filter(self, mock_client):
-        from bowtie_mcp.server import list_devices
-
-        mock_client.list_devices.return_value = {
-            "devices": {
-                "d1": {"id": "d1", "state": "pending"},
-                "d2": {"id": "d2", "state": "accepted"},
-            }
-        }
-        result = decode_result(await list_devices(state="pending"))
-        assert "d1" in result
-        assert "d2" not in result
 
     @pytest.mark.asyncio
     async def test_get_policy(self, mock_client):
@@ -80,171 +69,137 @@ class TestReadTools:
         assert result["tool"] == "list_users"
         assert result["status_code"] == 500
 
-
-class TestWriteToolsConfirmation:
     @pytest.mark.asyncio
-    async def test_write_returns_confirmation_when_not_confirmed(self, mock_client):
+    async def test_secret_looking_fields_never_reach_the_model(self, mock_client):
+        from bowtie_mcp.server import get_org_config, list_api_keys
+
+        mock_client.list_api_keys.return_value = {"k1": {"id": "k1", "name": "ci", "secret_hash": "abc"}}
+        mock_client.get_org_config.return_value = {"smtp_configuration": {"host": "mail", "password": "hunter2"}}
+        assert decode_result(await list_api_keys())["k1"] == {"id": "k1", "name": "ci", "secret_hash": "<hidden>"}
+        assert "hunter2" not in str(decode_result(await get_org_config()))
+
+
+class TestStagedWrites:
+    @pytest.mark.asyncio
+    async def test_write_is_staged_and_nothing_is_sent(self, mock_client):
         from bowtie_mcp.server import upsert_user
 
-        result = decode_result(
-            await upsert_user(name="Alice", email="alice@example.com", confirm=False)
-        )
-        assert result["confirmation_required"] is True
-        assert result["tool"] == "upsert_user"
+        result = decode_result(await upsert_user(name="Alice", email="alice@example.com"))
+        assert result["nothing_changed_yet"] is True
+        assert result["would_do"][0]["change"] == "create user"
+        assert result["controller"] == "bt0.test.example.com"
         mock_client.upsert_user.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_write_executes_when_confirmed(self, mock_client):
+    async def test_apply_change_carries_out_a_staged_write_and_records_it(self, mock_client):
+        from bowtie_mcp import state
+        from bowtie_mcp.access_tools import apply_change
         from bowtie_mcp.server import upsert_user
 
         mock_client.upsert_user.return_value = {"id": "u1", "name": "Alice"}
-        result = decode_result(
-            await upsert_user(name="Alice", email="alice@example.com", confirm=True)
-        )
-        assert result["name"] == "Alice"
+        staged = decode_result(await upsert_user(name="Alice", email="alice@example.com"))
+        applied = await apply_change(change_id=staged["change_id"])
+        assert applied["applied"] == ["create user"] and applied["result"]["name"] == "Alice"
+        sent = mock_client.upsert_user.call_args[0][0]
+        assert sent["name"] == "Alice" and sent["email"] == "alice@example.com"
+        (entry,) = state.read_changes(mock_client.connection.label)
+        assert entry["applied"] == ["create user"] and entry["by"] == "API key test-key-id"
+        # a change is carried out once
+        again = await apply_change(change_id=staged["change_id"])
+        assert "no pending proposal" in again["error"]
         mock_client.upsert_user.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_a_failed_write_is_reported_and_recorded(self, mock_client):
+        from bowtie_mcp import state
+        from bowtie_mcp.access_tools import apply_change
+        from bowtie_mcp.server import delete_user
+
+        mock_client.delete_user.side_effect = ApiError(409, "user must be disabled first", "/user/u1")
+        staged = decode_result(await delete_user(user_id="u1"))
+        applied = await apply_change(change_id=staged["change_id"])
+        assert applied["applied"] == [] and "disabled first" in applied["error"]
+        assert state.read_changes(mock_client.connection.label)[0]["failure"]["failed_step"] == "delete user"
+
+    @pytest.mark.asyncio
+    async def test_old_staged_writes_lapse(self, mock_client, monkeypatch):
+        from bowtie_mcp import policy
+        from bowtie_mcp.access_tools import apply_change
+        from bowtie_mcp.server import delete_user
+
+        staged = decode_result(await delete_user(user_id="u1"))
+        real = policy.time.time()
+        monkeypatch.setattr(policy.time, "time", lambda: real + policy.PROPOSAL_SECONDS + 1)
+        assert "30 minutes" in (await apply_change(change_id=staged["change_id"]))["error"]
+        mock_client.delete_user.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_skip_confirmation_env_var(self, mock_client, monkeypatch):
         import bowtie_mcp.server as server_mod
-        from bowtie_mcp.server import change_device_state
+        from bowtie_mcp.server import upsert_user
 
         monkeypatch.setattr(server_mod, "SKIP_CONFIRMATION", True)
-        mock_client.change_device_state.return_value = {
-            "devices": [{"id": "d1", "state": "accepted"}]
-        }
-        result = decode_result(
-            await change_device_state(device_ids=["d1"], state="accepted", confirm=False)
-        )
-        assert "confirmation_required" not in result
-        mock_client.change_device_state.assert_called_once()
+        mock_client.upsert_user.return_value = {"id": "u1", "name": "Alice"}
+        result = decode_result(await upsert_user(name="Alice"))
+        assert "change_id" not in result and result["name"] == "Alice"
+        mock_client.upsert_user.assert_called_once()
 
     @pytest.mark.asyncio
-    async def test_change_device_state_validates_state(self, mock_client):
-        from bowtie_mcp.server import change_device_state
+    async def test_a_controller_is_never_assigned_to_a_user(self, mock_client):
+        from bowtie_mcp.server import assign_device, delete_device
 
-        result = decode_result(
-            await change_device_state(
-                device_ids=["d1"], state="invalid", confirm=True
-            )
-        )
-        assert "error" in result
+        mock_client.get_device.return_value = {"id": "c1", "device_os": "bowtie_controller", "controller_id": "c1"}
+        for result in (await assign_device(device_id="c1", user_id="u1"), await delete_device(device_id="c1")):
+            assert "controller" in decode_result(result)["error"]
+        mock_client.assign_device.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_upsert_policy_simple_predicate(self, mock_client):
-        from bowtie_mcp.server import upsert_policy
+    async def test_an_ordinary_device_can_be_assigned(self, mock_client):
+        from bowtie_mcp.server import assign_device
 
-        mock_client.upsert_policy.return_value = {
-            "id": "p1",
-            "action": "Accept",
-        }
-        result = decode_result(
-            await upsert_policy(
-                source_predicate="AuthenticatedUser",
-                dest_group_id="rg1",
-                action="Accept",
-                confirm=True,
-            )
-        )
-        assert result["action"] == "Accept"
-        call_data = mock_client.upsert_policy.call_args[0][0]
-        assert call_data["source"]["predicate"] == "AuthenticatedUser"
+        mock_client.get_device.return_value = {"id": "d1", "device_os": "macos", "controller_id": None}
+        result = decode_result(await assign_device(device_id="d1", user_id="u1"))
+        assert result["would_do"][0]["details"] == {"device_id": "d1", "user_id": "u1"}
 
     @pytest.mark.asyncio
-    async def test_upsert_policy_group_predicate(self, mock_client):
-        from bowtie_mcp.server import upsert_policy
+    async def test_making_someone_an_administrator_is_flagged(self, mock_client):
+        from bowtie_mcp.server import upsert_user
 
-        mock_client.upsert_policy.return_value = {"id": "p1"}
-        await upsert_policy(
-            source_predicate="InUserGroup",
-            source_value="group-uuid",
-            dest_group_id="rg1",
-            action="Accept",
-            confirm=True,
-        )
-        call_data = mock_client.upsert_policy.call_args[0][0]
-        assert call_data["source"]["predicate"] == {"InUserGroup": "group-uuid"}
-
-    @pytest.mark.asyncio
-    async def test_upsert_policy_requires_source_value(self, mock_client):
-        from bowtie_mcp.server import upsert_policy
-
-        result = decode_result(
-            await upsert_policy(
-                source_predicate="InDeviceGroup",
-                dest_group_id="rg1",
-                action="Accept",
-                confirm=True,
-            )
-        )
-        assert "error" in result
-
-    @pytest.mark.asyncio
-    async def test_upsert_resource_port_range(self, mock_client):
-        from bowtie_mcp.server import upsert_resource
-
-        mock_client.upsert_resource.return_value = {"id": "r1"}
-        result = decode_result(
-            await upsert_resource(
-                name="Web",
-                protocol="tcp",
-                location_type="cidr",
-                location_value="10.0.0.0/24",
-                port_start=80,
-                port_end=443,
-                confirm=True,
-            )
-        )
-        call_data = mock_client.upsert_resource.call_args[0][0]
-        assert call_data["ports"] == {"range": [80, 443]}
-
-    @pytest.mark.asyncio
-    async def test_upsert_resource_port_collection(self, mock_client):
-        from bowtie_mcp.server import upsert_resource
-
-        mock_client.upsert_resource.return_value = {"id": "r1"}
-        await upsert_resource(
-            name="Web",
-            protocol="tcp",
-            location_type="ip",
-            location_value="10.0.0.1",
-            ports=[80, 443, 8080],
-            confirm=True,
-        )
-        call_data = mock_client.upsert_resource.call_args[0][0]
-        assert call_data["ports"] == {"collection": {"ports": [80, 443, 8080]}}
+        result = decode_result(await upsert_user(name="Bob", email="bob@example.com", role="FullAdministrator"))
+        assert "full control" in result["warnings"][0]
 
 
 class TestDnsTools:
     @pytest.mark.asyncio
-    async def test_upsert_dns_config_confirmation(self, mock_client):
+    async def test_upsert_dns_config_is_staged(self, mock_client):
         from bowtie_mcp.server import upsert_dns_config
 
         result = decode_result(
             await upsert_dns_config(
                 name="internal.example.com",
                 server_addrs=["10.0.0.53"],
-                confirm=False,
             )
         )
-        assert result["confirmation_required"] is True
-        assert result["details"]["name"] == "internal.example.com"
-        assert result["details"]["strategy_resolver"] == "overlay"
+        details = result["would_do"][0]["details"]
+        assert details["name"] == "internal.example.com"
+        assert details["strategy_resolver"] == "overlay"
+        mock_client.upsert_dns_config.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_upsert_dns_config_executes(self, mock_client):
+        from bowtie_mcp.access_tools import apply_change
         from bowtie_mcp.server import upsert_dns_config
 
         mock_client.upsert_dns_config.return_value = {"id": "dns1"}
-        result = decode_result(
+        staged = decode_result(
             await upsert_dns_config(
                 name="internal.example.com",
                 server_addrs=["10.0.0.53", "10.0.0.54"],
                 strategy_resolver="exclusive",
                 is_log=True,
-                confirm=True,
             )
         )
+        await apply_change(change_id=staged["change_id"])
         call_data = mock_client.upsert_dns_config.call_args[0][0]
         assert call_data["strategy_resolver"] == "exclusive"
         assert call_data["is_log"] is True

@@ -1,0 +1,235 @@
+"""First configuration of a freshly booted controller.
+
+Every step can be run again without doing harm: ids are derived from the
+deployment name, so a second run updates the same objects.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import uuid
+
+from .controller import Controller, ControllerError
+
+_NAMESPACE = uuid.UUID("6f0e1c1e-6a8c-4f52-9d35-0b7f1f8a2c11")
+
+
+def _stable_id(deployment: str, what: str) -> str:
+    return str(uuid.uuid5(_NAMESPACE, f"{deployment}:{what}"))
+
+
+def turn_off_telemetry(ctl: Controller) -> bool:
+    """Switch off every usage report to Bowtie. Returns True if anything changed."""
+    current = ctl.get("/organization/config/telemetry") or {}
+    wanted = {key: False for key in current}
+    wanted["enabled"] = False
+    if current == wanted:
+        return False
+    ctl.post("/organization/config/telemetry", wanted)
+    return True
+
+
+def _site_of_controller(org: dict, hostname: str) -> dict | None:
+    sites = org.get("sites") or []
+    for site in sites:
+        for ctrl in site.get("controllers") or []:
+            if hostname in str(ctrl.get("public_address", "")) or hostname in str(ctrl.get("https_endpoint", "")):
+                return site
+    return sites[0] if len(sites) == 1 else None
+
+
+def add_site_range(ctl: Controller, deployment: str, hostname: str, cidr: str) -> str:
+    """Tell the controller it can route to `cidr` (the network it sits in)."""
+    network = ipaddress.ip_network(cidr, strict=False)
+    org = ctl.get("/organization") or {}
+    site = _site_of_controller(org, hostname)
+    if not site:
+        return "skipped: could not tell which site this controller belongs to"
+    known = (site.get("routeable_ranges_v4") or []) + (site.get("routeable_ranges_v6") or [])
+    if any(str(r.get("range")) == str(network) for r in known):
+        return f"{network} was already routable"
+    ctl.post(
+        f"/site/{site['id']}/range",
+        {
+            "id": _stable_id(deployment, f"range:{network}"),
+            "site_id": site["id"],
+            "name": f"{deployment} network",
+            "description": "Added by bowtie-mcp at first setup",
+            "range": str(network),
+            "is_v4": network.version == 4,
+            "is_v6": network.version == 6,
+            "weight": 1,
+            "metric": 255,
+        },
+    )
+    return f"{network} is routable through this controller"
+
+
+def add_starter_access(ctl: Controller, deployment: str, cidr: str) -> str:
+    """One rule: the first admin may reach the controller's own network."""
+    me = ctl.me()
+    if not me.get("id"):
+        raise ControllerError("Could not read the signed-in user, so no starter rule was added.")
+    resource_id = _stable_id(deployment, "starter-resource")
+    group_id = _stable_id(deployment, "starter-group")
+    ctl.post(
+        "/policy/upsert_resource",
+        {
+            "id": resource_id,
+            "name": f"{deployment} network",
+            "protocol": "all",
+            "location": {"type": "cidr", "value": cidr},
+            "ports": {"range": [1, 65535]},
+        },
+    )
+    ctl.post(
+        "/policy/upsert_resource_group",
+        {
+            "id": group_id,
+            "name": f"{deployment} network (starter)",
+            "resources": [resource_id],
+            "inherited": [],
+        },
+    )
+    existing = (ctl.get("/policy") or {}).get("policies") or {}
+    policy_id = _stable_id(deployment, "starter-policy")
+    order = existing.get(policy_id, {}).get(
+        "order", max([p.get("order", 0) for p in existing.values()], default=-1) + 1
+    )
+    ctl.post(
+        "/policy/upsert_policy",
+        {
+            "id": policy_id,
+            "source": {"id": _stable_id(deployment, "starter-source"), "predicate": {"User": me["id"]}},
+            "dest": group_id,
+            "action": "Accept",
+            "order": order,
+            "status": "Enabled",
+        },
+    )
+    try:
+        ctl.post("/policy/force_refresh")
+    except Exception:
+        pass
+    return f"{me.get('email') or 'the first admin'} may reach {cidr}"
+
+
+# Tried in order for the private addresses handed to devices; the first that
+# does not overlap the controller's own network is used. The first entry is
+# the setup wizard's default.
+DEVICE_POOLS = ("10.128.0.0/16", "10.129.0.0/16", "172.20.0.0/16", "192.168.128.0/17")
+PUBLIC_RESOLVERS = ("1.1.1.1", "8.8.8.8")
+
+
+def name_organization(ctl: Controller, org_name: str | None, domain: str) -> str:
+    """A controller set up without the wizard is called "Demonstration" and has
+    no domain. Give it the domain its hostname sits in, and a name if one was given."""
+    org = ctl.get("/organization") or {}
+    change = {}
+    if not org.get("domain"):
+        change["domain"] = domain
+    if org_name and org.get("name") in ("", "Demonstration", None):
+        change["name"] = org_name
+    if not change:
+        return "left as it was"
+    ctl.post("/organization", change)
+    return "set " + " and ".join(f"{key} to {value}" for key, value in sorted(change.items()))
+
+
+def add_device_addresses(ctl: Controller, deployment: str, hostname: str, cidr: str) -> str:
+    """Give devices private IPv4 addresses, as the setup wizard does. Without
+    this a device has only an IPv6 address inside Bowtie and cannot reach
+    IPv4 addresses on the controller's network."""
+    if ctl.get("/organization/ipv4"):
+        return "devices already get private IPv4 addresses"
+    site = _site_of_controller(ctl.get("/organization") or {}, hostname)
+    if not site:
+        return "skipped: could not tell which site this controller belongs to"
+    network = ipaddress.ip_network(cidr, strict=False)
+    pool = next((p for p in DEVICE_POOLS if not ipaddress.ip_network(p).overlaps(network)), None)
+    if not pool:
+        return "skipped: no free private range found for device addresses"
+    ctl.post(
+        "/organization/ipv4",
+        {
+            "id": _stable_id(deployment, "device-pool"),
+            "range": pool,
+            "assign-addresses-from-here": "always-assign-random",
+            "skip-first-n-addresses": 1,
+            "site-strategies": {site["id"]: {"type": "nat"}},
+        },
+    )
+    return f"devices get private addresses from {pool}"
+
+
+def add_default_dns(ctl: Controller, deployment: str, hostname: str, domain: str) -> str:
+    """The wizard's default DNS entry: the organization's own domain, answered
+    by public resolvers, with the controller's own name left untranslated."""
+    if (ctl.get("/organization") or {}).get("dns"):
+        return "DNS was already configured"
+    servers = {}
+    for address in PUBLIC_RESOLVERS:
+        server_id = _stable_id(deployment, f"dns-server:{address}")
+        servers[server_id] = {"id": server_id, "addr": address, "order": 0}
+    exclude_id = _stable_id(deployment, "dns-exclude")
+    ctl.post(
+        "/organization/dns/upsert",
+        {
+            "id": _stable_id(deployment, "dns"),
+            "name": domain,
+            "servers": servers,
+            "is_counted": True,
+            "is_log": True,
+            "strategy_dns64": "fallback",
+            "strategy_resolver": "overlay",
+            "is_search_domain": False,
+            "dns64_exclude": {exclude_id: {"id": exclude_id, "name": hostname, "order": 0}},
+        },
+    )
+    return f"default DNS entry added for {domain}"
+
+
+def disable_open_rule(ctl: Controller) -> str:
+    """The setup wizard creates one rule that lets every approved device reach
+    everything. Switch it off, leaving it in place to be re-enabled."""
+    rules = ctl.get("/policy") or {}
+    groups = rules.get("resource_groups") or {}
+    for policy in (rules.get("policies") or {}).values():
+        group = groups.get(policy.get("dest")) or {}
+        if (
+            policy.get("source", {}).get("predicate") == "Always"
+            and policy.get("action") == "Accept"
+            and group.get("name") == "Allow All"
+        ):
+            if policy.get("status") == "Disabled":
+                return "the wizard's allow-everything rule was already off"
+            ctl.post("/policy/upsert_policy", {**policy, "status": "Disabled"})
+            try:
+                ctl.post("/policy/force_refresh")
+            except Exception:
+                pass
+            return "the wizard's allow-everything rule is switched off (still there to re-enable)"
+    return "no allow-everything rule was present"
+
+
+def run(ctl: Controller, dep: dict) -> dict:
+    """Run after the controller first answers. Telemetry goes first."""
+    done: dict = {}
+    if not dep.get("telemetry"):
+        changed = turn_off_telemetry(ctl)
+        done["telemetry"] = "switched off" if changed else "already off"
+    else:
+        done["telemetry"] = "left on, as requested"
+    cidr = (dep.get("network") or {}).get("cidr")
+    if dep.get("naming") != "bowtie_direct" and cidr:
+        # The setup wizard creates these itself; an unattended boot does not.
+        domain = dep["hostname"].split(".", 1)[1]
+        done["organization"] = name_organization(ctl, dep.get("org_name"), domain)
+        done["device_addresses"] = add_device_addresses(ctl, dep["name"], dep["hostname"], cidr)
+        done["dns"] = add_default_dns(ctl, dep["name"], dep["hostname"], domain)
+    if dep.get("starter_access") and cidr:
+        done["routing"] = add_site_range(ctl, dep["name"], dep["hostname"], cidr)
+        done["starter_rule"] = add_starter_access(ctl, dep["name"], cidr)
+        if dep.get("naming") == "bowtie_direct":
+            done["default_rule"] = disable_open_rule(ctl)
+    return done

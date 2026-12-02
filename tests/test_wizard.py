@@ -1,0 +1,430 @@
+"""The bowtie.direct path: finishing the setup wizard without a browser."""
+
+import datetime as dt
+import hashlib
+import json
+import ssl
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
+from websockets.sync.server import serve
+
+from bowtie_mcp import bootstrap, deploy, state, wizard
+
+KEY = "maple-thirst-orbit-candle-upward"
+CONSOLE = (
+    "\x1b[2m2026-12-01T20:00:01Z\x1b[0m \x1b[32m INFO\x1b[0m main bowtie_server: This Controller is still "
+    "being set up. Please use the following key to continue at your Controller's endpoint: stale-older-key-from-before\n"
+    "[   61.2] cloud-init finished\n"
+    "\nThis Controller is still being set up. Please use the following key to continue at https://203.0.113.10: "
+    f"{KEY}\n\n"
+    "When connecting over self-signed TLS, these fingerprints may be trusted:\n"
+    "{fp} (name: bowtie)\n"
+)
+
+
+# -- reading the console -----------------------------------------------------------------
+
+
+def test_the_newest_key_and_the_fingerprints_are_read_from_the_console():
+    fingerprint = ":".join(["AB"] * 32)
+    key, pins = wizard.read_console(CONSOLE.format(fp=fingerprint))
+    assert key == KEY and pins == [fingerprint]
+
+
+def test_nothing_is_found_before_the_banner_appears():
+    assert wizard.read_console("[  12.1] Reached target network-online.target\n") == (None, [])
+    assert wizard.read_console("") == (None, [])
+
+
+def test_the_cookie_is_the_hashed_key_the_wizard_expects():
+    # base64(sha256(key)), percent-encoded the way a browser returns it
+    assert wizard.cookie_for("a") == "setup-key=ypeBEsobvcr6wjGzmiPcTaeG7%2FgUfE5yuYB3ha%2FuSLs%3D"
+
+
+@pytest.mark.parametrize("name, ok", [
+    ("Acme Rockets", True), ("acme-2", True), ("A" * 45, True),
+    ("ab", False), ("Acme, Inc.", False), ("acme.example", False), ("-acme", False), ("A" * 46, False), ("Ünïcode", False),
+])
+def test_org_names_are_limited_to_what_makes_a_valid_hostname(name, ok):
+    assert bool(wizard.ORG_NAME_RE.match(name)) is ok
+
+
+# -- a local stand-in for a controller in setup mode ------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def certificate(tmp_path_factory):
+    """A throwaway self-signed certificate, like the one a new controller serves."""
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "bowtie")])
+    now = dt.datetime.now(dt.timezone.utc)
+    cert = (
+        x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+        .serial_number(x509.random_serial_number()).not_valid_before(now - dt.timedelta(minutes=1))
+        .not_valid_after(now + dt.timedelta(hours=1)).sign(key, hashes.SHA256())
+    )
+    folder = tmp_path_factory.mktemp("tls")
+    (folder / "cert.pem").write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    (folder / "key.pem").write_bytes(key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(folder / "cert.pem", folder / "key.pem")
+    digest = hashlib.sha256(cert.public_bytes(serialization.Encoding.DER)).digest()
+    return context, ":".join(f"{b:02X}" for b in digest)
+
+
+@pytest.fixture
+def http_side(certificate):
+    """Answers the wizard's plain HTTPS calls and records what it was sent."""
+    context, fingerprint = certificate
+    seen = {"requests": []}
+
+    class Handler(BaseHTTPRequestHandler):
+        def _reply(self, status, body=b"", headers=()):
+            self.send_response(status)
+            for key, value in headers:
+                self.send_header(key, value)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            seen["requests"].append(("POST", self.path, body))
+            ok = self.path == "/-net/setup/authenticate" and body == {"key": KEY}
+            self._reply(303 if ok else 401, headers=[("Location", "/setup")] if ok else ())
+
+        def do_GET(self):
+            seen["requests"].append(("GET", self.path, self.headers.get("Cookie")))
+            if self.headers.get("Cookie") != wizard.cookie_for(KEY):
+                return self._reply(401)
+            self._reply(200, json.dumps({"org_name": "Cool Ltd", "hostname": {"value": "bt0"}}).encode())
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield wizard.Setup("127.0.0.1", KEY, [fingerprint], port=server.server_address[1]), seen
+    server.shutdown()
+
+
+@pytest.fixture
+def stream_side(certificate):
+    """Speaks the wizard's websocket messages, as read from the controller's source."""
+    context, fingerprint = certificate
+    seen = {"cookies": [], "messages": []}
+    config = {"org_name": "Cool Ltd", "domain": "cool-ltd-4821.bowtie.direct",
+              "hostname": {"value": "bt0", "ready_to_dns": False}}
+
+    def handler(ws):
+        seen["cookies"].append(ws.request.headers.get("Cookie"))
+        for frame in ws:
+            message = json.loads(frame)
+            seen["messages"].append(message)
+            kind, value = message["type"], message.get("value") or {}
+            if kind == "update-setup-configuration" and "org_name" in value:
+                config["org_name"] = value["org_name"]
+                config["domain"] = value["org_name"].lower().replace(" ", "-") + "-7001.bowtie.direct"
+            elif kind == "update-setup-configuration" and "site_range" in value:
+                ws.send(json.dumps({"type": "network-invalid"}))
+                continue
+            elif kind == "finalize-dns":
+                config["hostname"]["ready_to_dns"] = True
+            elif kind != "get-setup-configuration":
+                continue  # like the real one: an update that changes nothing gets no reply
+            ws.send(json.dumps({"type": "setup-configuration", "value": config}))
+
+    server = serve(handler, "127.0.0.1", 0, ssl=context)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    port = server.socket.getsockname()[1]
+    yield wizard.Setup("127.0.0.1", KEY, [fingerprint], port=port), seen
+    server.shutdown()
+
+
+def test_the_pinned_connection_reads_state_without_ever_sending_the_key(http_side):
+    setup, seen = http_side
+    assert setup.state()["org_name"] == "Cool Ltd"
+    assert seen["requests"] == [("GET", "/-net/setup", wizard.cookie_for(KEY))]
+    assert setup.plain is False
+
+
+def test_a_certificate_the_console_did_not_print_gets_nothing(http_side):
+    setup, seen = http_side
+    impostor = wizard.Setup(setup.ip, KEY, [":".join(["00"] * 32)], port=setup.port)
+    with pytest.raises(wizard.WizardError, match="not one it printed"):
+        impostor.state()
+    with pytest.raises(wizard.WizardError, match="not one it printed"):
+        impostor.exchange([{"type": "finalize-dns"}], lambda s: True, seconds=2)
+    assert seen["requests"] == [] and impostor.plain is False  # nothing sent, and no quiet downgrade
+
+
+def test_a_wrong_key_is_reported_plainly(http_side):
+    setup, _ = http_side
+    wrong = wizard.Setup(setup.ip, "not-the-key", setup.pins, port=setup.port)
+    with pytest.raises(wizard.WizardError, match="did not accept the setup key"):
+        wrong.state()
+
+
+def test_setting_the_org_name_returns_the_name_bowtie_will_register(stream_side):
+    setup, seen = stream_side
+    result = setup.exchange(
+        [{"type": "update-setup-configuration", "value": {"org_name": "Acme Rockets"}}],
+        lambda s: s.get("org_name") == "Acme Rockets", seconds=5,
+    )
+    assert wizard.fqdn_of(result) == "bt0.acme-rockets-7001.bowtie.direct"
+    assert seen["cookies"] == [wizard.cookie_for(KEY)]
+    assert seen["messages"][0]["value"] == {"org_name": "Acme Rockets"}
+
+
+def test_a_value_the_controller_rejects_is_an_error_not_a_silent_stall(stream_side):
+    setup, _ = stream_side
+    with pytest.raises(wizard.WizardError, match="network-invalid"):
+        setup.exchange([{"type": "update-setup-configuration", "value": {"site_range": "10.9.0.0/16"}}],
+                       lambda s: False, seconds=5)
+
+
+def test_a_missing_confirmation_is_an_error(stream_side):
+    setup, _ = stream_side
+    tls = wizard._pinned_stream(setup.ip, setup.pins, setup.port)
+    with pytest.raises(wizard.WizardError, match="never confirmed"):
+        wizard._exchange(
+            lambda: wizard.ws_connect(f"ws://{setup.ip}/-net/setup/stream", sock=tls,
+                                      additional_headers={"Cookie": setup.cookie}),
+            [], lambda s: True, seconds=1, want_reply="user-saved")
+
+
+# -- the deployment flow around it --------------------------------------------------------------
+
+
+class FakeSetup:
+    """Scripted controller-in-setup. Records the order of everything asked of it."""
+
+    def __init__(self, world):
+        self.world = world
+
+    plain = True
+
+    def state(self):
+        self.world["log"].append("state")
+        return json.loads(json.dumps(self.world["state"]))
+
+    def exchange(self, messages, done, seconds=20):
+        for message in messages:
+            self.world["log"].append(("on_address", message))
+            value = message.get("value") or {}
+            if "org_name" in value:
+                self.world["state"]["org_name"] = value["org_name"]
+                self.world["state"]["domain"] = "acme-rockets-%d.bowtie.direct" % self.world["roll"]
+                self.world["roll"] += 1
+            if message["type"] == "finalize-dns":
+                self.world["state"]["hostname"]["ready_to_dns"] = True
+        return self.state()
+
+    def name_is_live(self, fqdn):
+        return self.world["live"]
+
+    def finished(self, fqdn):
+        return self.world["committed"]
+
+    def exchange_on_name(self, fqdn, messages, done, seconds=20, want_reply=None):
+        self.world["log"].append(("on_name", fqdn, messages[0]))
+        self.world["state"]["ready_to_initialize"] = True
+        return self.state()
+
+    def commit(self, fqdn):
+        self.world["log"].append(("commit", fqdn))
+        self.world["committed"] = True
+
+
+@pytest.fixture
+def direct(monkeypatch, fake):
+    from test_deploy import FakeCloud
+
+    cloud = FakeCloud()
+    cloud.console = ""
+    cloud.console_output = lambda ctx, name, instance_id: cloud.console
+    real_provider = deploy._provider
+    monkeypatch.setattr(deploy, "_provider", lambda n: real_provider(n) and cloud)
+    world = {
+        "log": [], "roll": 4821, "live": False, "committed": False,
+        "state": {"org_name": "Cool Ltd", "domain": "cool-ltd-1111.bowtie.direct", "tls_ok": False,
+                  "hostname": {"value": "bt0", "public_ip": None, "test_ok": False, "ready_to_dns": False},
+                  "network_options": {}, "ready_to_initialize": False},
+    }
+    monkeypatch.setattr(deploy.wizard, "Setup", lambda ip, key, pins, plain=False: FakeSetup(world))
+
+    def controller_for(name):
+        from bowtie_mcp.controller import Controller
+        dep = state.load(name)
+        fake.host = dep["hostname"]
+        fake.password = state.get_secret(name, "admin_password")
+        return Controller(dep["hostname"], dep["admin_email"], fake.password, transport=fake.transport)
+
+    monkeypatch.setattr(deploy, "controller_for", controller_for)
+    deploy.plan("acme", "aws", "admin@example.com", region="us-west-2", bowtie_direct=True, org_name="Acme Rockets")
+    return cloud, world
+
+
+def test_the_plan_says_what_the_bowtie_direct_option_sends(direct):
+    plan = deploy._describe_plan(state.load("acme"))
+    assert any("bt0.acme-rockets-NNNN.bowtie.direct" in line for line in plan["will_create"])
+    told = " ".join(plan["what_bowtie_receives"])
+    assert "hostname, public IP address and organization name" in told and "api.ipify.org" in told
+    assert any("switched off (not deleted)" in line for line in plan["after_boot"])
+
+
+def test_bowtie_direct_and_a_hostname_cannot_both_be_given():
+    with pytest.raises(deploy.DeployError, match="not both"):
+        deploy.plan("x-1", "aws", "a@example.com", hostname="bowtie.example.com", bowtie_direct=True, org_name="Acme")
+    with pytest.raises(deploy.DeployError, match="needs org_name"):
+        deploy.plan("x-1", "aws", "a@example.com", bowtie_direct=True, org_name="Acme, Inc.")
+
+
+def test_the_whole_bowtie_direct_path_in_order(direct, fake):
+    cloud, world = direct
+    status = deploy.apply("acme")
+    assert status["phase"] == "wizard_key"
+    # launched in wizard mode: nothing seeded, no unattended flag
+    assert "skip-gui-init" not in cloud.user_data and "init-users" not in cloud.user_data
+
+    cloud.console = CONSOLE.format(fp=":".join(["AB"] * 32))
+    assert deploy.status("acme")["phase"] == "wizard_name"
+    assert state.get_secret("acme", "setup_key") == KEY
+
+    # the controller has not found its network or address yet: wait, send nothing
+    assert deploy.status("acme")["phase"] == "wizard_name"
+    assert world["log"] == ["state"]
+
+    world["state"]["hostname"]["public_ip"] = "203.0.113.10"
+    world["state"]["network_options"] = {"ens5": ["172.31.5.9/20"]}
+    status = deploy.status("acme")
+    assert status["phase"] == "wizard_dns" and status["hostname"] == "bt0.acme-rockets-4821.bowtie.direct"
+
+    # name not resolving yet, then flags without a real certificate: still waiting
+    assert deploy.status("acme")["phase"] == "wizard_dns"
+    world["state"]["hostname"]["test_ok"] = world["state"]["tls_ok"] = True
+    assert deploy.status("acme")["phase"] == "wizard_dns"
+    world["live"] = True
+    assert deploy.status("acme")["phase"] == "wizard_admin"
+
+    assert deploy.status("acme")["phase"] == "booting"
+    assert state.get_secret("acme", "setup_key") in (None, "")
+    status = deploy.status("acme")
+    assert status["phase"] == "ready" and status["url"] == "https://bt0.acme-rockets-4821.bowtie.direct"
+
+    sent = [entry for entry in world["log"] if isinstance(entry, tuple)]
+    kinds = [(e[0], (e[1] if e[0] != "on_name" else e[2]).get("type") if e[0] != "commit" else None) for e in sent]
+    assert kinds == [("on_address", "update-setup-configuration"), ("on_address", "finalize-dns"),
+                     ("on_name", "update-setup-configuration"), ("commit", None)]
+    # the organization name went once; the password went only over the final, publicly certified name
+    password = state.get_secret("acme", "admin_password")
+    assert sent[0][1]["value"] == {"org_name": "Acme Rockets"}
+    assert password not in json.dumps([e for e in sent if e[0] == "on_address"])
+    on_name = sent[2]
+    assert on_name[1] == "bt0.acme-rockets-4821.bowtie.direct"
+    assert on_name[2]["value"] == {"owners": {"admin@example.com": {"password": password}},
+                                   "nic": ["ens5", "172.31.5.9/20"], "site_range": "172.31.0.0/16"}
+
+    # removing it cannot take the name back from Bowtie's DNS, and says so
+    result = deploy.destroy("acme", "acme")
+    assert "bt0.acme-rockets-4821.bowtie.direct stays in Bowtie's DNS" in result["still_there"]
+
+
+def test_a_repeated_step_never_resends_the_org_name(direct):
+    cloud, world = direct
+    deploy.apply("acme")
+    cloud.console = CONSOLE.format(fp=":".join(["AB"] * 32))
+    deploy.status("acme")
+    world["state"]["hostname"]["public_ip"] = "203.0.113.10"
+    world["state"]["network_options"] = {"ens5": ["172.31.5.9/20"]}
+    deploy.status("acme")
+    name = state.load("acme")["hostname"]
+    # pretend the last save was lost and the step runs again
+    dep = state.load("acme")
+    dep["phase"] = "wizard_name"
+    state.save("acme", dep)
+    deploy.status("acme")
+    assert state.load("acme")["hostname"] == name and world["roll"] == 4822
+    org_messages = [e for e in world["log"] if isinstance(e, tuple) and "org_name" in json.dumps(e)]
+    assert len(org_messages) == 1
+
+
+def test_a_controller_that_sees_the_wrong_address_stops_before_registering_anything(direct):
+    cloud, world = direct
+    deploy.apply("acme")
+    cloud.console = CONSOLE.format(fp=":".join(["AB"] * 32))
+    deploy.status("acme")
+    world["state"]["hostname"]["public_ip"] = "198.51.100.77"
+    world["state"]["network_options"] = {"ens5": ["172.31.5.9/20"]}
+    status = deploy.status("acme")
+    assert status["phase"] == "wizard_name" and "wrong address" in status["problem"]
+    assert not [e for e in world["log"] if isinstance(e, tuple)]
+
+
+def test_first_configuration_switches_off_the_wizards_open_rule(ctl, fake):
+    fake.resource_groups["g-open"] = {"id": "g-open", "name": "Allow All", "resources": [], "inherited": []}
+    fake.policies["p-open"] = {"id": "p-open", "source": {"id": "s", "predicate": "Always"}, "dest": "g-open",
+                               "action": "Accept", "order": 0, "status": "Enabled"}
+    dep = {"name": "acme", "hostname": fake.host, "network": {"cidr": "172.31.0.0/16"},
+           "telemetry": False, "starter_access": True, "naming": "bowtie_direct"}
+    done = bootstrap.run(ctl, dep)
+    assert "switched off" in done["default_rule"]
+    assert fake.policies["p-open"]["status"] == "Disabled" and "p-open" in fake.policies
+    starter = [p for p in fake.policies.values() if p["id"] != "p-open"]
+    assert len(starter) == 1 and starter[0]["status"] == "Enabled" and starter[0]["order"] == 1
+    assert "already off" in bootstrap.run(ctl, dep)["default_rule"]
+
+
+# -- a controller that answers plain HTTP where TLS was expected ----------------------------
+
+
+@pytest.fixture
+def plain_side():
+    """A controller before it has a name, answering plain HTTP on the TLS port too."""
+    seen = {"requests": []}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen["requests"].append(("GET", self.path, self.headers.get("Cookie")))
+            body = json.dumps({"org_name": "Cool Ltd", "hostname": {"value": "bt0"}}).encode()
+            ok = self.headers.get("Cookie") == wizard.cookie_for(KEY)
+            self.send_response(200 if ok else 401)
+            self.send_header("Content-Length", str(len(body) if ok else 0))
+            self.end_headers()
+            self.wfile.write(body if ok else b"")
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    port = server.server_address[1]
+    yield wizard.Setup("127.0.0.1", KEY, [":".join(["AB"] * 32)], port=port, plain_port=port), seen
+    server.shutdown()
+
+
+def test_a_later_step_tries_the_encrypted_channel_again_after_a_fallback(monkeypatch):
+    made = []
+    monkeypatch.setattr(deploy.wizard, "Setup", lambda *args, **kwargs: made.append((args, kwargs)) or "setup")
+    state.set_secret("acme", "setup_key", KEY)
+    dep = {"address": {"ip": "203.0.113.10"}, "wizard_pins": ["AB"], "wizard_plain": True}
+    assert deploy._setup("acme", dep) == "setup"
+    assert made == [(("203.0.113.10", KEY, ["AB"]), {})]  # no memory of the earlier plain step
+
+
+def test_when_the_controller_offers_no_tls_setup_falls_back_and_says_so(plain_side):
+    setup, seen = plain_side
+    assert setup.plain is False
+    assert setup.state()["org_name"] == "Cool Ltd"
+    assert setup.plain is True  # recorded, so the user can be told
+    # only the derived cookie went over the wire, never the key itself
+    assert seen["requests"] == [("GET", "/-net/setup", wizard.cookie_for(KEY))]
+    assert KEY not in json.dumps(seen["requests"])
