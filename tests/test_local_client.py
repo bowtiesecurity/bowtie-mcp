@@ -168,9 +168,21 @@ def test_an_installer_bowtie_did_not_sign_is_not_run(mac, monkeypatch, downloads
         return httpx.Response(200, content=body)
 
     monkeypatch.setattr(local_client.httpx, "Client", lambda *a, **k: real(*a, **{**k, "transport": httpx.MockTransport(handle)}))
-    with pytest.raises(local_client.ClientError, match="not signed by Bowtie"):
+    # "not signed" where the platform's checker exists, "could not be checked" where it does not
+    with pytest.raises(local_client.ClientError, match="not signed by Bowtie|could not be checked"):
         local_client.install("acme", "bowtie.example.com")
     assert ran == [] and not list((state.home() / "installs" / "acme").iterdir())
+
+
+def test_if_the_signature_cannot_be_checked_the_installer_is_refused(tmp_path, monkeypatch):
+    def missing(*args, **kwargs):
+        raise FileNotFoundError("pkgutil")
+
+    monkeypatch.setattr(local_client.subprocess, "run", missing)
+    package = tmp_path / "Bowtie.pkg"
+    package.write_bytes(b"x")
+    with pytest.raises(local_client.ClientError, match="could not be checked"):
+        local_client.verify_publisher(package, {"os": "macos", "type": "pkg"})
 
 
 def test_a_computer_already_set_up_elsewhere_is_left_alone(mac, downloads, tmp_path):

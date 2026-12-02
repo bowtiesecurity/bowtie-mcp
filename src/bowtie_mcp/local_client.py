@@ -245,7 +245,17 @@ def _verify_rpm(path: Path) -> None:
 
 def verify_publisher(path: Path, want: dict) -> str:
     """Refuse an installer Bowtie did not sign. macOS and Windows packages are
-    checked here and again, as administrator, on the copy that is installed."""
+    checked here and again, as administrator, on the copy that is installed.
+    If the check itself cannot be run, the installer is refused."""
+    try:
+        return _verify_publisher(path, want)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ClientError(
+            f"The installer's signature could not be checked ({type(exc).__name__}), so it was not installed."
+        ) from None
+
+
+def _verify_publisher(path: Path, want: dict) -> str:
     kind = want["type"]
     if kind == "deb":
         _verify_deb(path)
