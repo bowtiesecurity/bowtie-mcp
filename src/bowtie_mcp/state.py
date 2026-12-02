@@ -2,29 +2,59 @@
 
 One JSON file per deployment under ~/.bowtie-mcp (override with
 BOWTIE_MCP_HOME). Secrets go to the operating system keychain when one
-is available and to a 0600 file otherwise.
+is available and to an owner-only file otherwise.
+
+Files are created owner-only from the first byte, written through a unique
+temporary file and moved into place, and never followed through a symbolic
+link. Changes to staged proposals happen under a lock.
 """
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import json
 import os
 import re
+import stat
+import tempfile
 from pathlib import Path
 
 NAME_RE = re.compile(r"^[a-z][a-z0-9-]{1,30}[a-z0-9]$")
 _SERVICE = "bowtie-mcp"
+_POSIX = os.name == "posix"
 
 
 class StateError(Exception):
     pass
 
 
+# -- the folder -------------------------------------------------------------
+
+
+def _own_private_dir(path: Path) -> Path:
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if _POSIX:
+        info = path.lstat()
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            raise StateError(f"{path} must be a real folder, not a link.")
+        if info.st_uid != os.getuid():
+            raise StateError(f"{path} belongs to another user; refusing to keep state there.")
+        if info.st_mode & 0o077:
+            os.chmod(path, 0o700)
+    return path
+
+
 def home() -> Path:
-    root = Path(os.environ.get("BOWTIE_MCP_HOME", Path.home() / ".bowtie-mcp"))
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    return root
+    return _own_private_dir(Path(os.environ.get("BOWTIE_MCP_HOME", Path.home() / ".bowtie-mcp")))
+
+
+def private_dir(*parts: str) -> Path:
+    """A folder under the state folder, checked the same way."""
+    path = home()
+    for part in parts:
+        path = _own_private_dir(path / part)
+    return path
 
 
 def check_name(name: str) -> str:
@@ -37,9 +67,7 @@ def check_name(name: str) -> str:
 
 
 def _deployments() -> Path:
-    path = home() / "deployments"
-    path.mkdir(mode=0o700, exist_ok=True)
-    return path
+    return private_dir("deployments")
 
 
 def _path(name: str) -> Path:
@@ -50,24 +78,79 @@ def _side_file(name: str, suffix: str) -> Path:
     return _deployments() / f"{check_name(name)}.{suffix}"
 
 
+# -- reading and writing ------------------------------------------------------
+
+
+def _read(path: Path) -> str | None:
+    """The file's text, or None if it does not exist. Links are not followed."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise StateError(f"Could not open {path.name}: {exc.strerror}.") from None
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        info = os.fstat(fh.fileno())
+        if not stat.S_ISREG(info.st_mode) or (_POSIX and info.st_uid != os.getuid()):
+            raise StateError(f"{path.name} is not a file this user owns.")
+        return fh.read()
+
+
+def _write(path: Path, text: str) -> None:
+    """Owner-only from creation, complete or absent, never through a link."""
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+@contextlib.contextmanager
+def _locked():
+    """One writer at a time across processes."""
+    lock = _deployments() / ".lock"
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        if _POSIX:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        else:
+            import msvcrt
+
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+        yield
+    finally:
+        if not _POSIX:
+            import msvcrt
+
+            with contextlib.suppress(OSError):
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        os.close(fd)
+
+
 def exists(name: str) -> bool:
     return _path(name).exists()
 
 
 def load(name: str) -> dict:
-    path = _path(name)
-    if not path.exists():
+    text = _read(_path(name))
+    if text is None:
         known = ", ".join(list_names()) or "none"
         raise StateError(f"No deployment named '{name}'. Known deployments: {known}.")
-    return json.loads(path.read_text())
+    return json.loads(text)
 
 
 def save(name: str, data: dict) -> None:
-    path = _path(name)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=2, sort_keys=True))
-    os.chmod(tmp, 0o600)
-    tmp.replace(path)
+    _write(_path(name), json.dumps(data, indent=2, sort_keys=True))
 
 
 def delete(name: str) -> None:
@@ -93,16 +176,8 @@ def _secrets_file() -> Path:
 
 
 def _read_file_secrets() -> dict:
-    path = _secrets_file()
-    return json.loads(path.read_text()) if path.exists() else {}
-
-
-def _write_file_secrets(data: dict) -> None:
-    path = _secrets_file()
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data))
-    os.chmod(tmp, 0o600)
-    tmp.replace(path)
+    text = _read(_secrets_file())
+    return json.loads(text) if text else {}
 
 
 def _keyring():
@@ -128,9 +203,10 @@ def set_secret(name: str, key: str, value: str) -> None:
     if ring:
         ring.set_password(_SERVICE, f"{name}:{key}", value)
         return
-    data = _read_file_secrets()
-    data[f"{name}:{key}"] = value
-    _write_file_secrets(data)
+    with _locked():
+        data = _read_file_secrets()
+        data[f"{name}:{key}"] = value
+        _write(_secrets_file(), json.dumps(data))
 
 
 def get_secret(name: str, key: str) -> str | None:
@@ -150,10 +226,11 @@ def delete_secrets(name: str) -> None:
                 ring.delete_password(_SERVICE, f"{name}:{key}")
             except Exception:
                 pass
-    data = _read_file_secrets()
-    kept = {k: v for k, v in data.items() if not k.startswith(f"{name}:")}
-    if kept != data:
-        _write_file_secrets(kept)
+    with _locked():
+        data = _read_file_secrets()
+        kept = {k: v for k, v in data.items() if not k.startswith(f"{name}:")}
+        if kept != data:
+            _write(_secrets_file(), json.dumps(kept))
 
 
 # -- change log --------------------------------------------------------------
@@ -164,25 +241,63 @@ def log_change(name: str, entry: dict) -> None:
     for policy edits, so this file is the trail."""
     path = _side_file(name, "changes.jsonl")
     entry = {"at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), **entry}
-    with path.open("a") as fh:
-        fh.write(json.dumps(entry, sort_keys=True) + "\n")
-    os.chmod(path, 0o600)
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    with _locked():
+        fd = os.open(path, flags, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, sort_keys=True) + "\n")
 
 
 def read_changes(name: str, limit: int = 20) -> list[dict]:
-    path = _side_file(name, "changes.jsonl")
-    if not path.exists():
+    text = _read(_side_file(name, "changes.jsonl"))
+    if not text:
         return []
-    lines = path.read_text().splitlines()[-limit:]
-    return [json.loads(line) for line in lines]
+    return [json.loads(line) for line in text.splitlines()[-max(1, limit):]]
 
 
-def load_proposals(name: str) -> dict:
-    path = _side_file(name, "proposals.json")
-    return json.loads(path.read_text()) if path.exists() else {}
+# -- staged proposals ---------------------------------------------------------
 
 
-def save_proposals(name: str, data: dict) -> None:
-    path = _side_file(name, "proposals.json")
-    path.write_text(json.dumps(data, indent=2, sort_keys=True))
-    os.chmod(path, 0o600)
+def _proposals(name: str) -> dict:
+    text = _read(_side_file(name, "proposals.json"))
+    return json.loads(text) if text else {}
+
+
+def add_proposal(name: str, change_id: str, record: dict, keep_seconds: float, now: float) -> None:
+    """Store a proposal and drop the ones that have lapsed."""
+    with _locked():
+        kept = {k: v for k, v in _proposals(name).items() if now - v.get("created", 0) < keep_seconds}
+        kept[change_id] = record
+        _write(_side_file(name, "proposals.json"), json.dumps(kept, indent=2, sort_keys=True))
+
+
+def peek_proposal(name: str, change_id: str) -> dict | None:
+    return _proposals(name).get(change_id)
+
+
+def take_proposal(name: str, change_id: str) -> dict | None:
+    """Remove a proposal and hand it back. A proposal can be taken once, so
+    it can be carried out once."""
+    with _locked():
+        proposals = _proposals(name)
+        record = proposals.pop(change_id, None)
+        if record is not None:
+            _write(_side_file(name, "proposals.json"), json.dumps(proposals, indent=2, sort_keys=True))
+        return record
+
+
+# -- diagnostics for the user ---------------------------------------------------
+
+
+def diagnostics_path() -> Path:
+    return home() / "diagnostics.log"
+
+
+def diagnostic(kind: str, text: str) -> None:
+    """Keep raw output (installer messages, console text) where only the user
+    can read it. It is never returned by a tool."""
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    stamp = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+    fd = os.open(diagnostics_path(), flags, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8", errors="replace") as fh:
+        fh.write(f"--- {stamp} {kind}\n{(text or '')[-20000:]}\n")

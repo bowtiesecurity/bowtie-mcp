@@ -11,12 +11,14 @@ from __future__ import annotations
 import hashlib
 import ipaddress
 import json
+import re
 import time
 import uuid
 from typing import Any
 
-from . import state
+from . import redact, state
 from .controller import Controller, ControllerError
+from .validate import display, object_id
 
 PROTOCOLS = ("all", "tcp", "udp", "http", "https", "icmp4", "icmp6")
 ACTIONS = ("Accept", "Reject", "Drop")
@@ -73,32 +75,48 @@ def snapshot(ctl: Controller) -> dict:
     return snap
 
 
-def fingerprint(snap: dict) -> str:
+def memberships(ctl: Controller, snap: dict) -> dict:
+    """Who is in each user group. Asked per group, so only done when a
+    proposal is made or applied."""
+    found = {}
+    for group_id in snap["user_groups"]:
+        try:
+            answer = ctl.get(f"/group/{object_id(group_id)}/list") or {}
+            found[group_id] = sorted(str(u) for u in answer.get("users") or [])
+        except Exception:
+            found[group_id] = None
+    return found
+
+
+def fingerprint(snap: dict, members: dict | None = None) -> str:
     """Changes when anything a proposal could depend on changes."""
     stable = {
         "policies": snap["policies"],
         "resources": snap["resources"],
         "resource_groups": snap["resource_groups"],
-        "users": {i: [u.get("email"), u.get("status")] for i, u in snap["users"].items()},
+        "users": {i: [u.get("email"), u.get("status"), u.get("role")] for i, u in snap["users"].items()},
         "user_groups": {i: g.get("name") for i, g in snap["user_groups"].items()},
+        "memberships": members or {},
         "devices": {
-            i: [d.get("state"), d.get("assigned_to_user")] for i, d in snap["devices"].items()
+            i: [d.get("state"), d.get("assigned_to_user"), d.get("controller_id"), d.get("device_os")]
+            for i, d in snap["devices"].items()
         },
-        "collections": sorted(snap.get("collections", {})),
+        "device_groups": snap.get("device_groups", {}),
+        "collections": snap.get("collections", {}),
     }
-    return hashlib.sha256(json.dumps(stable, sort_keys=True, default=str).encode()).hexdigest()[:16]
+    return hashlib.sha256(json.dumps(stable, sort_keys=True, default=str).encode()).hexdigest()[:32]
 
 
 def _user_label(user: dict | None, user_id: str = "") -> str:
     if not user:
         return f"unknown user {user_id}"
-    return user.get("email") or user.get("username") or user.get("name") or user_id
+    return display(user.get("email") or user.get("username") or user.get("name") or user_id)
 
 
 def _device_label(device: dict | None, device_id: str = "") -> str:
     if not device:
         return f"unknown device {device_id}"
-    return device.get("name") or device.get("serial") or device_id
+    return display(device.get("name") or device.get("serial") or device_id)
 
 
 def who_text(predicate: Any, snap: dict) -> str:
@@ -112,12 +130,12 @@ def who_text(predicate: Any, snap: dict) -> str:
             return f"user {_user_label(snap['users'].get(value), value)}"
         if kind == "InUserGroup":
             group = snap["user_groups"].get(value)
-            return f"user group {group['name'] if group else 'unknown ' + value}"
+            return f"user group {display(group['name']) if group else 'unknown ' + display(value)}"
         if kind == "Device":
             return f"device {_device_label(snap['devices'].get(value), value)}"
         if kind == "InDeviceGroup":
             group = snap["device_groups"].get(value)
-            return f"device group {group['name'] if group else value}"
+            return f"device group {display(group['name']) if group else display(value)}"
         if kind in ("And", "Or", "Nor"):
             word = {"And": "all of", "Or": "any of", "Nor": "none of"}[kind]
             parts = [who_text(node.get("predicate"), snap) for node in value]
@@ -143,7 +161,7 @@ def resource_text(resource: dict) -> str:
         where = f"collection {where}"
     protocol = resource.get("protocol", "all")
     tail = "" if protocol in ("icmp4", "icmp6") else f", {ports_text(resource.get('ports'))}"
-    return f"{resource.get('name', '?')} ({protocol} to {where}{tail})"
+    return f"{display(resource.get('name', '?'))} ({display(protocol, 12)} to {display(where)}{tail})"
 
 
 def group_resources(group: dict, snap: dict, _seen: set | None = None) -> list[dict]:
@@ -165,7 +183,7 @@ def group_text(group_id: str, snap: dict) -> str:
     if not group:
         return f"a destination that does not exist ({group_id}); this rule matches nothing"
     inside = [resource_text(r) for r in group_resources(group, snap)]
-    return f"{group['name']}: " + ("; ".join(inside) if inside else "empty, matches nothing")
+    return f"{display(group['name'])}: " + ("; ".join(inside) if inside else "empty, matches nothing")
 
 
 def policy_text(policy: dict, snap: dict) -> str:
@@ -411,7 +429,7 @@ def _one(change: dict, snap: dict, work: dict, steps: list, warnings: list) -> N
             if existing["id"] in group.get("resources", []):
                 group["resources"] = [r for r in group["resources"] if r != existing["id"]]
         steps.append(
-            _step(kind, op, "DELETE", f"/policy/resource/{existing['id']}", None,
+            _step(kind, op, "DELETE", f"/policy/resource/{object_id(existing['id'])}", None,
                   f"Delete resource {resource_text(existing)}", resource_text(existing), None)
         )
 
@@ -450,7 +468,7 @@ def _one(change: dict, snap: dict, work: dict, steps: list, warnings: list) -> N
             )
         before = group_text(existing["id"], work)
         del work["resource_groups"][existing["id"]]
-        steps.append(_step(kind, op, "DELETE", f"/policy/resource_group/{existing['id']}", None,
+        steps.append(_step(kind, op, "DELETE", f"/policy/resource_group/{object_id(existing['id'])}", None,
                            f"Delete destination {existing['name']}", before, None))
 
     elif kind == "policy" and op == "upsert":
@@ -511,7 +529,7 @@ def _one(change: dict, snap: dict, work: dict, steps: list, warnings: list) -> N
         if existing.get("action") == "Accept" and existing.get("status") != "Disabled":
             warnings.append(f"Deleting this rule takes away access: {before}")
         del work["policies"][existing["id"]]
-        steps.append(_step(kind, op, "DELETE", f"/policy/{existing['id']}", None,
+        steps.append(_step(kind, op, "DELETE", f"/policy/{object_id(existing['id'])}", None,
                            f"Delete rule: {before}", before, None))
 
     elif kind == "user_group" and op == "upsert":
@@ -535,7 +553,7 @@ def _one(change: dict, snap: dict, work: dict, steps: list, warnings: list) -> N
                 )
             members = [_need(work["users"], ref, "user", _user_label) for ref in change["members"]]
             emails = sorted(_user_label(m) for m in members)
-            steps.append(_step("user_group", "members", "POST", f"/group/{body['id']}/set_membership",
+            steps.append(_step("user_group", "members", "POST", f"/group/{object_id(body['id'])}/set_membership",
                                {"users": [{"id": m["id"]} for m in members]},
                                f"Set members of {body['name']} to exactly: {', '.join(emails) or 'nobody'}",
                                None, emails))
@@ -560,7 +578,7 @@ def _one(change: dict, snap: dict, work: dict, steps: list, warnings: list) -> N
                 "Delete or change those rules in the same request."
             )
         del work["user_groups"][existing["id"]]
-        steps.append(_step(kind, op, "DELETE", f"/group/{existing['id']}", None,
+        steps.append(_step(kind, op, "DELETE", f"/group/{object_id(existing['id'])}", None,
                            f"Delete user group {existing['name']}", existing["name"], None))
 
     elif kind == "device":
@@ -568,7 +586,7 @@ def _one(change: dict, snap: dict, work: dict, steps: list, warnings: list) -> N
         new_state = change.get("state")
         if new_state not in DEVICE_STATES:
             raise PolicyError(f"state must be one of {', '.join(DEVICE_STATES)}.")
-        if device.get("controller_id") or str(device.get("device_os", "")).lower().find("controller") >= 0:
+        if _is_controller(device):
             raise PolicyError("That device is a controller; its state is not changed from here.")
         label = _device_label(device)
         if new_state == "accepted":
@@ -583,23 +601,39 @@ def _one(change: dict, snap: dict, work: dict, steps: list, warnings: list) -> N
 # -- proposals ----------------------------------------------------------------------
 
 
-def propose(ctl: Controller, name: str, changes: list[dict], reason: str = "") -> dict:
+# What a stored step may ask the Controller to do. A step read back from disk
+# is checked against this before it is sent.
+_STEP_ROUTES = {
+    "POST": re.compile(
+        r"^/(policy/(upsert_resource|upsert_resource_group|upsert_policy)|group/upsert|group/addusers"
+        r"|group/removeusers|group/[0-9a-f-]{36}/set_membership|device/state)$"
+    ),
+    "DELETE": re.compile(r"^/(policy/(resource/|resource_group/)?[0-9a-f-]{36}|group/[0-9a-f-]{36})$"),
+}
+
+
+def _is_controller(device: dict) -> bool:
+    return bool(device.get("controller_id")) or "controller" in str(device.get("device_os", "")).lower()
+
+
+def propose(ctl: Controller, name: str, changes: list[dict], reason: str = "", binding: dict | None = None) -> dict:
     snap = snapshot(ctl)
     built = build(snap, changes)
-    change_id = uuid.uuid4().hex[:8]
-    proposals = {
-        key: value
-        for key, value in state.load_proposals(name).items()
-        if time.time() - value["created"] < PROPOSAL_SECONDS
-    }
-    proposals[change_id] = {
-        "created": time.time(),
-        "fingerprint": fingerprint(snap),
-        "reason": reason,
-        "steps": built["steps"],
-        "warnings": built["warnings"],
-    }
-    state.save_proposals(name, proposals)
+    change_id = uuid.uuid4().hex[:12]
+    state.add_proposal(
+        name,
+        change_id,
+        {
+            "created": time.time(),
+            **(binding or {}),
+            "fingerprint": fingerprint(snap, memberships(ctl, snap)),
+            "reason": display(reason, 300),
+            "steps": built["steps"],
+            "warnings": built["warnings"],
+        },
+        PROPOSAL_SECONDS,
+        time.time(),
+    )
     return {
         "change_id": change_id,
         "nothing_changed_yet": True,
@@ -621,17 +655,32 @@ def _diff_line(step: dict) -> dict:
 
 
 def apply(ctl: Controller, name: str, change_id: str) -> dict:
-    proposals = state.load_proposals(name)
-    proposal = proposals.get(change_id)
-    if not proposal:
+    """Take a proposal and carry it out. It is removed before anything is
+    sent, so it can be carried out once."""
+    proposal = state.take_proposal(name, change_id)
+    if not proposal or "steps" not in proposal:
         raise PolicyError(f"There is no pending proposal '{change_id}'. Propose the change again.")
+    return apply_taken(ctl, name, change_id, proposal)
+
+
+def apply_taken(ctl: Controller, name: str, change_id: str, proposal: dict) -> dict:
     if time.time() - proposal["created"] > PROPOSAL_SECONDS:
         raise PolicyError("That proposal is more than 30 minutes old. Propose the change again.")
-    if fingerprint(snapshot(ctl)) != proposal["fingerprint"]:
+    for step in proposal["steps"]:
+        route = _STEP_ROUTES.get(step.get("method"))
+        if not route or not route.match(str(step.get("path"))):
+            raise PolicyError("That proposal contains a step these tools do not make. Propose the change again.")
+    snap = snapshot(ctl)
+    if fingerprint(snap, memberships(ctl, snap)) != proposal["fingerprint"]:
         raise PolicyError(
             "The controller's rules, users or devices have changed since this was proposed. "
             "Propose the change again so it is checked against the current state."
         )
+    for step in proposal["steps"]:
+        if step["kind"] == "device":
+            for item in (step.get("body") or {}).get("devices", []):
+                if _is_controller(snap["devices"].get(str(item.get("id")), {"controller_id": "unknown"})):
+                    raise PolicyError("That proposal touches a controller or an unknown device. Nothing was changed.")
 
     done: list[str] = []
     failure = None
@@ -640,7 +689,7 @@ def apply(ctl: Controller, name: str, change_id: str) -> dict:
             ctl.request(step["method"], step["path"], step["body"])
             done.append(step["summary"])
         except Exception as exc:
-            failure = {"failed_step": step["summary"], "error": str(exc)}
+            failure = {"failed_step": step["summary"], "error": redact.text(display(exc, 300))}
             break
     if any(step["kind"] != "device" for step in proposal["steps"]) and done:
         try:
@@ -658,8 +707,6 @@ def apply(ctl: Controller, name: str, change_id: str) -> dict:
             "failure": failure,
         },
     )
-    del proposals[change_id]
-    state.save_proposals(name, proposals)
 
     result: dict = {"applied": done}
     if failure:

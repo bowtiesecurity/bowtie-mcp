@@ -21,6 +21,9 @@ DISK_GB = 50
 DNS_SERVICE = "Cloud DNS"
 ACCOUNT_OPTION = "gcp_project"
 LABEL = "bowtie-mcp-deployment"
+# A random value made when a deployment is planned. It is part of every
+# resource name and is checked before a resource is reused or removed.
+ID_LABEL = "bowtie-mcp-id"
 
 COMPUTE = "https://compute.googleapis.com/compute/v1"
 DNS = "https://dns.googleapis.com/dns/v1"
@@ -187,21 +190,37 @@ def plan_lines(dep: dict) -> list[str]:
     ]
 
 
-def _resource(name: str) -> str:
-    return f"bowtie-{name}"
+def _resource(name: str, dep_id: str | None = None) -> str:
+    """Deployments made before ids existed keep their plain name."""
+    return f"bowtie-{name}-{dep_id[:8]}" if dep_id else f"bowtie-{name}"
 
 
-def ensure_firewall(gcp: Gcp, name: str, net: dict) -> str:
-    rule = _resource(name)
+def _mark(name: str, dep_id: str | None) -> str:
+    return f"Bowtie controller {name}" + (f" [{ID_LABEL}={dep_id}]" if dep_id else "")
+
+
+def _ours(resource: dict, name: str, dep_id: str | None) -> bool:
+    """True if this resource was made for this deployment."""
+    if "labels" in resource or resource.get("kind", "").endswith("#instance"):
+        labels = resource.get("labels") or {}
+        return labels.get(ID_LABEL) == dep_id if dep_id else labels.get(LABEL) == name
+    return str(resource.get("description", "")).startswith(_mark(name, dep_id))
+
+
+def ensure_firewall(gcp: Gcp, name: str, net: dict, dep_id: str | None = None) -> str:
+    rule = _resource(name, dep_id)
     url = f"{gcp.base}/global/firewalls"
-    if not gcp.call("GET", f"{url}/{rule}", ok_missing=True):
+    found = gcp.call("GET", f"{url}/{rule}", ok_missing=True)
+    if found and not _ours(found, name, dep_id):
+        raise GcpError(f"A firewall rule named {rule} already exists and was not made by this deployment.")
+    if not found:
         gcp.wait(
             gcp.call(
                 "POST",
                 url,
                 {
                     "name": rule,
-                    "description": f"Bowtie controller {name}: HTTPS, tunnel and certificate checks",
+                    "description": _mark(name, dep_id) + ": HTTPS, tunnel and certificate checks",
                     "network": net["network"],
                     "direction": "INGRESS",
                     "sourceRanges": ["0.0.0.0/0"],
@@ -216,12 +235,15 @@ def ensure_firewall(gcp: Gcp, name: str, net: dict) -> str:
     return rule
 
 
-def ensure_address(gcp: Gcp, name: str) -> dict:
+def ensure_address(gcp: Gcp, name: str, dep_id: str | None = None) -> dict:
     url = f"{gcp.base}/regions/{gcp.region}/addresses"
-    found = gcp.call("GET", f"{url}/{_resource(name)}", ok_missing=True)
+    resource = _resource(name, dep_id)
+    found = gcp.call("GET", f"{url}/{resource}", ok_missing=True)
+    if found and not _ours(found, name, dep_id):
+        raise GcpError(f"An address named {resource} already exists and was not made by this deployment.")
     if not found:
-        gcp.wait(gcp.call("POST", url, {"name": _resource(name), "description": f"Bowtie controller {name}"}))
-        found = gcp.call("GET", f"{url}/{_resource(name)}")
+        gcp.wait(gcp.call("POST", url, {"name": resource, "description": _mark(name, dep_id)}))
+        found = gcp.call("GET", f"{url}/{resource}")
     return {"id": found["name"], "ip": found["address"]}
 
 
@@ -234,15 +256,22 @@ def _rrset(gcp: Gcp, zone_id: str, hostname: str) -> dict | None:
     return sets[0] if sets else None
 
 
-def upsert_record(gcp: Gcp, zone_id: str, hostname: str, ip: str) -> None:
+def create_record(gcp: Gcp, zone_id: str, hostname: str, ip: str) -> bool:
+    """Add the A record. An existing record is never replaced. Returns True
+    only when this call created the record."""
     fqdn = hostname.rstrip(".") + "."
-    change: dict = {"additions": [{"name": fqdn, "type": "A", "ttl": 60, "rrdatas": [ip]}]}
     existing = _rrset(gcp, zone_id, hostname)
     if existing:
         if existing.get("rrdatas") == [ip]:
-            return
-        change["deletions"] = [existing]
+            return False
+        raise GcpError(
+            f"{hostname} already has an A record in this zone, pointing somewhere else. It was "
+            "left alone. Remove that record or choose another hostname, then apply again."
+        )
+    # An addition with no deletion is refused by Cloud DNS if a record appeared in the meantime.
+    change = {"additions": [{"name": fqdn, "type": "A", "ttl": 60, "rrdatas": [ip]}]}
     gcp.call("POST", f"{DNS}/projects/{gcp.project}/managedZones/{zone_id}/changes", change)
+    return True
 
 
 def delete_record(gcp: Gcp, zone_id: str, hostname: str, ip: str) -> bool:
@@ -256,14 +285,18 @@ def delete_record(gcp: Gcp, zone_id: str, hostname: str, ip: str) -> bool:
     return False
 
 
-def _find_instance(gcp: Gcp, name: str) -> dict | None:
-    """The deployment's instance, whichever zone of the region it is in."""
-    listing = gcp.call(
-        "GET", f"{gcp.base}/aggregated/instances?filter=name%3D{_resource(name)}"
-    ) or {}
+def _find_instance(gcp: Gcp, name: str, dep_id: str | None = None, zone: str | None = None) -> dict | None:
+    """The deployment's own instance: in the zone it was planned for, under
+    its own name, and labelled as this deployment's."""
+    resource = _resource(name, dep_id)
+    if zone:
+        instance = gcp.call("GET", f"{gcp.base}/zones/{zone}/instances/{resource}", ok_missing=True)
+        return instance if instance and _ours(instance, name, dep_id) else None
+    listing = gcp.call("GET", f"{gcp.base}/aggregated/instances?filter=name%3D{resource}") or {}
     for scope in (listing.get("items") or {}).values():
         for instance in scope.get("instances", []):
-            return instance
+            if _ours(instance, name, dep_id):
+                return instance
     return None
 
 
@@ -276,19 +309,21 @@ def launch(
     address: dict,
     instance_type: str,
     user_data: str,
+    dep_id: str | None = None,
 ) -> str:
     """Start the controller on its reserved address. Safe to call again."""
-    if _find_instance(gcp, name):
-        return _resource(name)
     zone = net["zone"]
+    resource = _resource(name, dep_id)
+    if _find_instance(gcp, name, dep_id, zone):
+        return resource
     gcp.wait(
         gcp.call(
             "POST",
             f"{gcp.base}/zones/{zone}/instances",
             {
-                "name": _resource(name),
+                "name": resource,
                 "machineType": f"zones/{zone}/machineTypes/{instance_type}",
-                "labels": {LABEL: name},
+                "labels": {LABEL: name, **({ID_LABEL: dep_id} if dep_id else {})},
                 "tags": {"items": [firewall_id]},
                 "disks": [
                     {
@@ -313,31 +348,41 @@ def launch(
             },
         )
     )
-    return _resource(name)
+    return resource
 
 
-def console_output(gcp: Gcp, name: str, instance_id: str) -> str:
+def console_output(gcp: Gcp, name: str, instance_id: str, dep_id: str | None = None, zone: str | None = None) -> str:
     """What the instance has written to its serial console so far."""
-    instance = _find_instance(gcp, name)
+    instance = _find_instance(gcp, name, dep_id, zone)
     if not instance:
         return ""
     out = gcp.call("GET", instance["selfLink"] + "/serialPort?port=1", ok_missing=True) or {}
     return out.get("contents", "")
 
 
-def destroy(gcp: Gcp, name: str, dns: dict | None = None) -> list[str]:
-    """Remove everything named for this deployment. Returns what was removed."""
+def destroy(
+    gcp: Gcp, name: str, dns: dict | None = None, dep_id: str | None = None, zone: str | None = None
+) -> list[str]:
+    """Remove what this deployment created, after checking each resource is
+    its own. The DNS record goes first, and only if this deployment created
+    it, so the name never points at an address that has been given up."""
     removed: list[str] = []
-    instance = _find_instance(gcp, name)
+    resource = _resource(name, dep_id)
+    address_url = f"{gcp.base}/regions/{gcp.region}/addresses/{resource}"
+    address = gcp.call("GET", address_url, ok_missing=True)
+    if address and not _ours(address, name, dep_id):
+        address = None
+
+    if address and dns and dns.get("zone_id") and dns.get("created"):
+        if delete_record(gcp, dns["zone_id"], dns["hostname"], address["address"]):
+            removed.append(f"DNS record {dns['hostname']}")
+
+    instance = _find_instance(gcp, name, dep_id, zone)
     if instance:
         gcp.wait(gcp.call("DELETE", instance["selfLink"]))
         removed.append(f"instance {instance['name']}")
 
-    address_url = f"{gcp.base}/regions/{gcp.region}/addresses/{_resource(name)}"
-    address = gcp.call("GET", address_url, ok_missing=True)
     if address:
-        if dns and dns.get("zone_id") and delete_record(gcp, dns["zone_id"], dns["hostname"], address["address"]):
-            removed.append(f"DNS record {dns['hostname']}")
         for attempt in range(12):
             try:
                 gcp.wait(gcp.call("DELETE", address_url))
@@ -348,8 +393,9 @@ def destroy(gcp: Gcp, name: str, dns: dict | None = None) -> list[str]:
                 time.sleep(5)  # still attached for a moment after the instance goes
         removed.append(f"address {address['address']}")
 
-    firewall_url = f"{gcp.base}/global/firewalls/{_resource(name)}"
-    if gcp.call("GET", firewall_url, ok_missing=True):
+    firewall_url = f"{gcp.base}/global/firewalls/{resource}"
+    firewall = gcp.call("GET", firewall_url, ok_missing=True)
+    if firewall and _ours(firewall, name, dep_id):
         gcp.wait(gcp.call("DELETE", firewall_url))
-        removed.append(f"firewall rule {_resource(name)}")
+        removed.append(f"firewall rule {resource}")
     return removed

@@ -2,13 +2,42 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import httpx
 
+from bowtie_mcp import redact
 from bowtie_mcp.connection import Connection, resolve
+from bowtie_mcp.controller import said
+from bowtie_mcp.validate import Invalid, display, object_id
 
 API_PREFIX = "/-net/api/v0"
+
+# Values a log filter may contain. Anything else is refused before it is
+# placed inside a query.
+_LOG_FILTERS = {
+    "verdict": re.compile(r"^(Accept|Reject|Drop)$"),
+    "protocol": re.compile(r"^[a-z0-9]{1,10}$"),
+    "destination": re.compile(r"^[0-9A-Fa-f:./]{1,64}$"),
+    "domain": re.compile(r"^[A-Za-z0-9._-]{1,253}$"),
+    "category": re.compile(r"^[A-Za-z0-9/_-]{1,80}$"),
+}
+_LOG_TIME = re.compile(r"^(\d{10,19}|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2}))$")
+MAX_LOG_LINES = 5000
+
+
+def _id(value: Any) -> str:
+    """An object id on its way into a URL path."""
+    return object_id(value)
+
+
+def _log_filter(kind: str, value: str) -> str:
+    if kind in ("device_id", "user_id"):
+        return object_id(value, kind.replace("_", " "))
+    if not _LOG_FILTERS[kind].match(value):
+        raise Invalid(f"That {kind} filter is not in a form that can be searched for.")
+    return value
 
 
 class AuthError(Exception):
@@ -16,13 +45,14 @@ class AuthError(Exception):
 
 
 class ApiError(Exception):
-    """Raised on non-2xx responses from the Bowtie API."""
+    """Raised on non-2xx responses from the Bowtie API. Carries the status
+    and a short, cleaned excerpt of the answer, never the raw body."""
 
     def __init__(self, status_code: int, detail: str, url: str) -> None:
         self.status_code = status_code
-        self.detail = detail
-        self.url = url
-        super().__init__(f"HTTP {status_code} from {url}: {detail}")
+        self.detail = display(redact.text(detail or ""), 160)
+        self.url = display(url, 120)
+        super().__init__(f"HTTP {status_code} from {self.url}.{said(detail)}")
 
 
 class BowtieClient:
@@ -43,6 +73,9 @@ class BowtieClient:
         self._api_key_id, self._api_key_secret = conn.api_key or (None, None)
         self._username = conn.email
         self._password = conn.password
+        redact.remember(conn.password)
+        if conn.api_key:
+            redact.remember(conn.api_key[1])
         self._client: httpx.AsyncClient | None = None
         self._authenticated = False
 
@@ -73,6 +106,8 @@ class BowtieClient:
             )
             if resp.status_code not in (200, 301, 302, 303):
                 raise AuthError(f"Login failed: HTTP {resp.status_code}")
+            for cookie in self._client.cookies.jar:
+                redact.remember(cookie.value)
             self._authenticated = True
         else:
             raise AuthError(
@@ -135,13 +170,13 @@ class BowtieClient:
         return await self._request("GET", "/users")
 
     async def get_user(self, user_id: str) -> dict:
-        return await self._request("GET", f"/user/{user_id}")
+        return await self._request("GET", f"/user/{_id(user_id)}")
 
     async def upsert_user(self, data: dict) -> dict:
         return await self._request("POST", "/user/upsert", json=data)
 
     async def delete_user(self, user_id: str) -> dict:
-        return await self._request("DELETE", f"/user/{user_id}")
+        return await self._request("DELETE", f"/user/{_id(user_id)}")
 
     async def get_current_user(self) -> dict:
         return await self._request("POST", "/user/me")
@@ -154,10 +189,10 @@ class BowtieClient:
         return await self._request("GET", "/group")
 
     async def get_user_group(self, group_id: str) -> dict:
-        return await self._request("GET", f"/group/{group_id}")
+        return await self._request("GET", f"/group/{_id(group_id)}")
 
     async def list_users_in_group(self, group_id: str) -> dict:
-        return await self._request("GET", f"/group/{group_id}/list")
+        return await self._request("GET", f"/group/{_id(group_id)}/list")
 
     async def upsert_user_group(self, data: dict) -> dict:
         return await self._request("POST", "/group/upsert", json=data)
@@ -173,7 +208,7 @@ class BowtieClient:
         )
 
     async def delete_user_group(self, group_id: str) -> dict:
-        return await self._request("DELETE", f"/group/{group_id}")
+        return await self._request("DELETE", f"/group/{_id(group_id)}")
 
     # ------------------------------------------------------------------
     # Devices
@@ -183,13 +218,13 @@ class BowtieClient:
         return await self._request("GET", "/device")
 
     async def get_device(self, device_id: str) -> dict:
-        return await self._request("GET", f"/device/{device_id}")
+        return await self._request("GET", f"/device/{_id(device_id)}")
 
     async def update_device(self, device_id: str, data: dict) -> dict:
-        return await self._request("POST", f"/device/{device_id}", json=data)
+        return await self._request("POST", f"/device/{_id(device_id)}", json=data)
 
     async def delete_device(self, device_id: str) -> dict:
-        return await self._request("DELETE", f"/device/{device_id}")
+        return await self._request("DELETE", f"/device/{_id(device_id)}")
 
     async def change_device_state(self, devices: list[dict]) -> dict:
         """Approve or reject devices. Each item: {id: uuid, state: pending|accepted|rejected}."""
@@ -216,10 +251,10 @@ class BowtieClient:
     # ------------------------------------------------------------------
 
     async def get_device_group(self, group_id: str) -> dict:
-        return await self._request("GET", f"/device_group/{group_id}")
+        return await self._request("GET", f"/device_group/{_id(group_id)}")
 
     async def list_devices_in_group(self, group_id: str) -> dict:
-        return await self._request("GET", f"/device_group/{group_id}/list")
+        return await self._request("GET", f"/device_group/{_id(group_id)}/list")
 
     async def upsert_device_group(self, data: dict) -> dict:
         return await self._request("POST", "/device_group/upsert", json=data)
@@ -243,7 +278,7 @@ class BowtieClient:
         )
 
     async def delete_device_group(self, group_id: str) -> dict:
-        return await self._request("DELETE", f"/device_group/{group_id}")
+        return await self._request("DELETE", f"/device_group/{_id(group_id)}")
 
     # ------------------------------------------------------------------
     # Policy Engine
@@ -275,13 +310,13 @@ class BowtieClient:
         return org.get("dns", {})
 
     async def get_dns_config(self, dns_id: str) -> dict:
-        return await self._request("POST", f"/organization/dns/{dns_id}")
+        return await self._request("POST", f"/organization/dns/{_id(dns_id)}")
 
     async def upsert_dns_config(self, data: dict) -> dict:
         return await self._request("POST", "/organization/dns/upsert", json=data)
 
     async def delete_dns_config(self, dns_id: str) -> dict:
-        return await self._request("DELETE", f"/organization/dns/{dns_id}")
+        return await self._request("DELETE", f"/organization/dns/{_id(dns_id)}")
 
     # ------------------------------------------------------------------
     # Organization
@@ -304,13 +339,13 @@ class BowtieClient:
         return await self._request("GET", "/site")
 
     async def get_site(self, site_id: str) -> dict:
-        return await self._request("GET", f"/site/{site_id}")
+        return await self._request("GET", f"/site/{_id(site_id)}")
 
     async def upsert_site(self, data: dict) -> dict:
         return await self._request("POST", "/site", json=data)
 
     async def delete_site(self, site_id: str) -> dict:
-        return await self._request("DELETE", f"/site/{site_id}")
+        return await self._request("DELETE", f"/site/{_id(site_id)}")
 
     # ------------------------------------------------------------------
     # Collections
@@ -320,7 +355,7 @@ class BowtieClient:
         return await self._request("GET", "/collection")
 
     async def get_collection(self, collection_id: str) -> dict:
-        return await self._request("GET", f"/collection/{collection_id}")
+        return await self._request("GET", f"/collection/{_id(collection_id)}")
 
     async def upsert_collection(self, data: dict) -> dict:
         return await self._request("POST", "/collection/upsert", json=data)
@@ -344,7 +379,7 @@ class BowtieClient:
         )
 
     async def delete_collection(self, collection_id: str) -> dict:
-        return await self._request("DELETE", f"/collection/{collection_id}")
+        return await self._request("DELETE", f"/collection/{_id(collection_id)}")
 
     # ------------------------------------------------------------------
     # DNS Block Lists
@@ -357,7 +392,7 @@ class BowtieClient:
         return await self._request("POST", "/dns_block_list", json=data)
 
     async def delete_dns_block_list(self, block_list_id: str) -> dict:
-        return await self._request("DELETE", f"/dns_block_list/{block_list_id}")
+        return await self._request("DELETE", f"/dns_block_list/{_id(block_list_id)}")
 
     # ------------------------------------------------------------------
     # Threat Categories
@@ -403,7 +438,7 @@ class BowtieClient:
         return await self._request("POST", "/api_keys", json=data)
 
     async def delete_api_key(self, api_key_id: str) -> dict:
-        return await self._request("DELETE", f"/api_keys/{api_key_id}")
+        return await self._request("DELETE", f"/api_keys/{_id(api_key_id)}")
 
     async def get_current_api_key(self) -> dict:
         return await self._request("GET", "/api_keys/me")
@@ -417,7 +452,7 @@ class BowtieClient:
 
     async def get_controller(self, controller_id: str) -> dict:
         return await self._request(
-            "GET", f"/organization/controller/{controller_id}"
+            "GET", f"/organization/controller/{_id(controller_id)}"
         )
 
     # ------------------------------------------------------------------
@@ -431,7 +466,7 @@ class BowtieClient:
         return await self._request("POST", "/route_exclusion", json=data)
 
     async def delete_route_exclusion(self, exclusion_id: str) -> dict:
-        return await self._request("DELETE", f"/route_exclusion/{exclusion_id}")
+        return await self._request("DELETE", f"/route_exclusion/{_id(exclusion_id)}")
 
     # ------------------------------------------------------------------
     # Loki Log Queries
@@ -452,12 +487,15 @@ class BowtieClient:
             end: RFC3339 or Unix epoch end time.
             limit: Max number of log lines to return.
         """
+        if not _LOG_TIME.match(str(start)) or not _LOG_TIME.match(str(end)):
+            raise Invalid("Log times must be RFC3339 timestamps or epoch nanoseconds.")
+        limit = max(1, min(int(limit), MAX_LOG_LINES))
         client = await self._ensure_client()
         url = f"{API_PREFIX}/loki_federation/api/v1/query_range"
         params = {
             "query": query,
-            "start": start,
-            "end": end,
+            "start": str(start),
+            "end": str(end),
             "limit": str(limit),
         }
         resp = await client.get(url, params=params)
@@ -500,15 +538,15 @@ class BowtieClient:
         selector = '{audit_type="packet_queue"}'
         filters = ""
         if device_id:
-            filters += f' |= "attribute_device_id={device_id}"'
+            filters += f' |= "attribute_device_id={_log_filter("device_id", device_id)}"'
         if user_id:
-            filters += f' |= "attribute_user_id={user_id}"'
+            filters += f' |= "attribute_user_id={_log_filter("user_id", user_id)}"'
         if verdict:
-            filters += f' |= "attribute_verdict={verdict}"'
+            filters += f' |= "attribute_verdict={_log_filter("verdict", verdict)}"'
         if destination:
-            filters += f' |= "{destination}"'
+            filters += f' |= "{_log_filter("destination", destination)}"'
         if protocol:
-            filters += f' |= "attribute_protocol={protocol}"'
+            filters += f' |= "attribute_protocol={_log_filter("protocol", protocol)}"'
 
         query = selector + filters
         return await self._loki_query_range(query, start, end, limit)
@@ -530,11 +568,11 @@ class BowtieClient:
         """
         filters = ""
         if domain:
-            filters += f' |= "{domain}"'
+            filters += f' |= "{_log_filter("domain", domain)}"'
         if device_id:
-            filters += f' |= "{device_id}"'
+            filters += f' |= "{_log_filter("device_id", device_id)}"'
         if category:
-            filters += f' |= "{category}"'
+            filters += f' |= "{_log_filter("category", category)}"'
 
         query = '{audit_type="dns_block"}' + filters
         return await self._loki_query_range(query, start, end, limit)

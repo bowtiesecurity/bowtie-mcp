@@ -2,7 +2,7 @@ import pytest
 import yaml
 from argon2.low_level import Type, verify_secret
 
-from bowtie_mcp import bootstrap, cloudinit, deploy, state
+from bowtie_mcp import aws, bootstrap, cloudinit, deploy, state
 from bowtie_mcp.controller import Controller, ControllerError, scrub
 
 IMAGE = {"id": "ami-1", "name": "bowtie-controller-amazon-26.11.003", "version": "26.11.003", "root_device": "/dev/xvda"}
@@ -19,13 +19,17 @@ class FakeCloud:
     def __init__(self, zone=None):
         self.zone = zone
         self.did: list = []
+        self.ids: set = set()
         self.user_data = None
+        self.account = "123456789012"
+        self.existing_record = None
+        self.console = ""
 
     def connect(self, region, account=None):
         return {"region": region or "us-west-2", "account": account}
 
     def identity(self, sess):
-        return {"account": "123456789012", "signed_in_as": "arn:aws:iam::123456789012:user/me",
+        return {"account": self.account, "signed_in_as": f"arn:aws:iam::{self.account}:user/me",
                 "region": sess["region"]}
 
     def plan_lines(self, dep):
@@ -43,24 +47,33 @@ class FakeCloud:
     def estimate(self, instance_type):
         return "about $0.05 an hour"
 
-    def ensure_firewall(self, sess, name, net):
+    def ensure_firewall(self, sess, name, net, dep_id=None):
         self.did.append("firewall")
+        self.ids.add(dep_id)
         return "sg-1"
 
-    def ensure_address(self, sess, name):
+    def ensure_address(self, sess, name, dep_id=None):
         self.did.append("address")
+        self.ids.add(dep_id)
         return {"id": "eipalloc-1", "ip": "203.0.113.10"}
 
-    def upsert_record(self, sess, zone_id, hostname, ip):
+    def create_record(self, sess, zone_id, hostname, ip):
+        if self.existing_record and self.existing_record != ip:
+            raise aws.AwsError(f"{hostname} already has an A record in this zone, pointing somewhere else.")
         self.did.append(("record", zone_id, hostname, ip))
+        return not self.existing_record
 
-    def launch(self, sess, name, image, net, firewall_id, address, instance_type, user_data):
+    def launch(self, sess, name, image, net, firewall_id, address, instance_type, user_data, dep_id=None):
         self.did.append("launch")
+        self.ids.add(dep_id)
         self.user_data = user_data
         return "i-1"
 
-    def destroy(self, sess, name, dns=None):
-        self.did.append(("destroy", dns))
+    def console_output(self, sess, name, instance_id, dep_id=None, zone=None):
+        return self.console
+
+    def destroy(self, sess, name, dns=None, dep_id=None, zone=None):
+        self.did.append(("destroy", dns, dep_id))
         return ["instance i-1", "address 203.0.113.10"]
 
 
@@ -87,6 +100,11 @@ def cloud(monkeypatch, fake):
 
 def _plan(**extra):
     return deploy.plan("acme", "aws", "admin@example.com", hostname="bowtie.example.com", region="us-west-2", **extra)
+
+
+def _apply(name="acme"):
+    """Apply the plan currently on record, as the tool does with the id the user was shown."""
+    return deploy.apply(name, state.load(name)["plan_id"])
 
 
 # -- cloud-init ------------------------------------------------------------------------
@@ -144,7 +162,7 @@ def test_plan_refuses_bad_input(cloud, kwargs, message):
 
 def test_apply_with_dns_in_the_account_creates_the_record_then_launches(cloud, fake):
     _plan()
-    status = deploy.apply("acme")
+    status = _apply()
     assert cloud.did == ["firewall", "address", ("record", "Z1", "bowtie.example.com", "203.0.113.10"), "launch"]
     assert status["phase"] == "booting" and "admin_login" not in status
     status = deploy.status("acme")
@@ -164,7 +182,7 @@ def test_a_plan_with_telemetry_off_says_so(cloud):
 
 def test_when_asked_first_boot_turns_telemetry_off_before_anything_else(cloud, fake):
     _plan(telemetry=False)
-    deploy.apply("acme")
+    _apply()
     deploy.status("acme")
     writes = [(m, p) for m, p, _ in fake.calls if m == "POST"]
     assert writes[0] == ("POST", "/organization/config/telemetry")
@@ -176,7 +194,7 @@ def test_when_asked_first_boot_turns_telemetry_off_before_anything_else(cloud, f
 
 def test_telemetry_is_left_on_by_default(cloud, fake):
     _plan(starter_access=False)
-    deploy.apply("acme")
+    _apply()
     status = deploy.status("acme")
     assert all(fake.telemetry.values())
     assert status["configured"]["telemetry"] == "left on"
@@ -190,7 +208,7 @@ def test_without_dns_in_the_account_nothing_launches_until_the_name_resolves(clo
     plan = _plan()
     assert any("add one A record" in line for line in plan["will_create"])
     monkeypatch.setattr(deploy, "_resolves_to", lambda host, ip: False)
-    status = deploy.apply("acme")
+    status = _apply()
     assert status["phase"] == "awaiting_dns" and "launch" not in cloud.did
     assert "bowtie.example.com  A  203.0.113.10" in status["next"]
     monkeypatch.setattr(deploy, "_resolves_to", lambda host, ip: True)
@@ -201,17 +219,17 @@ def test_without_dns_in_the_account_nothing_launches_until_the_name_resolves(clo
 
 def test_apply_can_be_run_again_without_creating_things_twice(cloud):
     _plan()
-    deploy.apply("acme")
+    _apply()
     first = list(cloud.did)
     password = state.get_secret("acme", "admin_password")
-    deploy.apply("acme")
+    _apply()
     assert cloud.did == first
     assert state.get_secret("acme", "admin_password") == password
 
 
 def test_a_live_deployment_cannot_be_planned_over(cloud):
     _plan()
-    deploy.apply("acme")
+    _apply()
     deploy.status("acme")
     with pytest.raises(deploy.DeployError, match="already exists"):
         _plan()
@@ -219,7 +237,7 @@ def test_a_live_deployment_cannot_be_planned_over(cloud):
 
 def test_destroy_needs_the_name_repeated_and_forgets_everything(cloud):
     _plan()
-    deploy.apply("acme")
+    _apply()
     with pytest.raises(deploy.DeployError, match="confirm_name"):
         deploy.destroy("acme", "acme-typo")
     assert state.exists("acme")
@@ -232,13 +250,82 @@ def test_destroy_needs_the_name_repeated_and_forgets_everything(cloud):
     assert "still_there" not in result  # the record was ours and went with the rest
 
 
-def test_destroy_says_when_the_users_own_dns_record_is_left_behind(cloud, monkeypatch):
+def test_destroy_stops_while_someone_elses_dns_record_points_at_the_address(cloud, monkeypatch):
     cloud.zone = None  # the user added the record where their domain is hosted
     _plan()
     monkeypatch.setattr(deploy, "_resolves_to", lambda host, ip: True)
-    deploy.apply("acme")
+    _apply()
     result = deploy.destroy("acme", "acme")
-    assert "bowtie.example.com was added by the user" in result["still_there"]
+    assert result["removed"] == [] and "still points at this deployment's address" in result["blocked"]
+    assert state.exists("acme") and not [d for d in cloud.did if d[0] == "destroy"]
+    # only after the user accepts leaving the name behind
+    result = deploy.destroy("acme", "acme", accept_dangling_dns=True)
+    assert "instance i-1" in result["removed"] and "still points at 203.0.113.10" in result["still_there"]
+    assert not state.exists("acme")
+
+
+def test_a_plan_that_was_never_applied_is_removed_without_touching_the_cloud(cloud):
+    _plan()
+    result = deploy.destroy("acme", "acme")
+    assert result["removed"] == ["the plan; nothing had been created in the cloud"]
+    assert cloud.did == [] and not state.exists("acme")
+
+
+def test_only_the_plan_the_user_was_shown_can_be_applied(cloud):
+    first = _plan()
+    with pytest.raises(deploy.DeployError, match="not the id of the current plan"):
+        deploy.apply("acme", "000000000000")
+    second = _plan(instance_type="t3.xlarge")  # a later plan replaces the first
+    assert second["plan_id"] != first["plan_id"]
+    with pytest.raises(deploy.DeployError, match="not the id of the current plan"):
+        deploy.apply("acme", first["plan_id"])
+    assert cloud.did == []
+    deploy.apply("acme", second["plan_id"])
+    assert "firewall" in cloud.did
+
+
+def test_resources_are_tied_to_an_id_made_for_this_plan(cloud):
+    _plan()
+    dep_id = state.load("acme")["deployment_id"]
+    _apply()
+    deploy.status("acme")
+    assert len(dep_id) == 32 and cloud.ids == {dep_id}
+    deploy.destroy("acme", "acme")
+    assert cloud.did[-1][2] == dep_id
+    _plan()
+    assert state.load("acme")["deployment_id"] != dep_id  # never reused
+
+
+def test_other_cloud_credentials_stop_everything(cloud):
+    _plan()
+    _apply()
+    cloud.account = "999999999999"  # a different account is now signed in
+    with pytest.raises(deploy.DeployError, match="belongs to cloud account 123456789012"):
+        deploy.destroy("acme", "acme")
+    assert state.exists("acme") and not [d for d in cloud.did if d[0] == "destroy"]
+
+
+def test_an_existing_dns_record_is_never_replaced(cloud):
+    cloud.existing_record = "198.51.100.7"  # the name is in use for something else
+    _plan()
+    with pytest.raises(aws.AwsError, match="already has an A record"):
+        _apply()
+    assert "launch" not in cloud.did
+
+
+def test_a_record_the_user_already_made_stays_theirs(cloud, monkeypatch):
+    cloud.existing_record = "203.0.113.10"  # already points at this deployment's address
+    monkeypatch.setattr(deploy, "_resolves_to", lambda host, ip: True)
+    _plan()
+    _apply()
+    assert state.load("acme")["dns"]["created"] is False
+    blocked = deploy.destroy("acme", "acme")
+    assert "did not create that DNS record" in blocked["blocked"]
+
+
+def test_deployment_names_cannot_collide_with_environment_labels(cloud):
+    with pytest.raises(deploy.DeployError, match='cannot start with "env-"'):
+        deploy.plan("env-0123456789abcdef", "aws", "admin@example.com", hostname="bowtie.example.com")
 
 
 def test_forgetting_an_attached_controller_touches_no_cloud(cloud, live):

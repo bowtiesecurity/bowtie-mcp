@@ -17,6 +17,10 @@ from botocore.exceptions import ClientError
 
 BOWTIE_ACCOUNT = "055761336000"
 TAG_KEY = "bowtie-mcp:deployment"
+# Set to a random value made when a deployment is planned and kept only in its
+# local record. Resources are found and removed by this tag, never by name
+# alone, so two deployments with the same name cannot touch each other.
+ID_TAG = "bowtie-mcp:id"
 IMAGE_NAME = re.compile(r"^bowtie-controller-amazon-(\d{2})\.(\d{2})\.(\d{3})$")
 DEFAULT_TYPE = "t3.medium"
 DISK_GB = 50
@@ -138,20 +142,23 @@ def estimate(instance_type: str) -> str:
     return f"about ${total:.2f} an hour (roughly ${monthly:.0f} a month) at US list prices"
 
 
-def _tags(name: str, kind: str) -> list[dict]:
-    return [
-        {
-            "ResourceType": kind,
-            "Tags": [
-                {"Key": TAG_KEY, "Value": name},
-                {"Key": "Name", "Value": f"bowtie-{name}"},
-            ],
-        }
-    ]
+def _tags(name: str, kind: str, dep_id: str | None) -> list[dict]:
+    tags = [{"Key": TAG_KEY, "Value": name}, {"Key": "Name", "Value": f"bowtie-{name}"}]
+    if dep_id:
+        tags.append({"Key": ID_TAG, "Value": dep_id})
+    return [{"ResourceType": kind, "Tags": tags}]
 
 
-def _tag_filter(name: str) -> dict:
+def _tag_filter(name: str, dep_id: str | None) -> dict:
+    """Deployments made before ids existed are still matched by name."""
+    if dep_id:
+        return {"Name": f"tag:{ID_TAG}", "Values": [dep_id]}
     return {"Name": f"tag:{TAG_KEY}", "Values": [name]}
+
+
+def _ours(resource: dict, name: str, dep_id: str | None) -> bool:
+    tags = {t["Key"]: t["Value"] for t in resource.get("Tags") or resource.get("TagSet") or []}
+    return tags.get(ID_TAG) == dep_id if dep_id else tags.get(TAG_KEY) == name
 
 
 def plan_lines(dep: dict) -> list[str]:
@@ -163,17 +170,17 @@ def plan_lines(dep: dict) -> list[str]:
     ]
 
 
-def ensure_firewall(sess: boto3.Session, name: str, net: dict) -> str:
+def ensure_firewall(sess: boto3.Session, name: str, net: dict, dep_id: str | None = None) -> str:
     vpc_id = net["vpc_id"]
     ec2 = sess.client("ec2")
-    found = ec2.describe_security_groups(Filters=[_tag_filter(name)])["SecurityGroups"]
+    found = ec2.describe_security_groups(Filters=[_tag_filter(name, dep_id)])["SecurityGroups"]
     if found:
         return found[0]["GroupId"]
     group_id = ec2.create_security_group(
-        GroupName=f"bowtie-{name}",
+        GroupName=f"bowtie-{name}-{dep_id[:8]}" if dep_id else f"bowtie-{name}",
         Description=f"Bowtie controller {name}: HTTPS, tunnel and certificate checks",
         VpcId=vpc_id,
-        TagSpecifications=_tags(name, "security-group"),
+        TagSpecifications=_tags(name, "security-group", dep_id),
     )["GroupId"]
     everyone = [{"CidrIp": "0.0.0.0/0"}]
     ec2.authorize_security_group_ingress(
@@ -187,61 +194,85 @@ def ensure_firewall(sess: boto3.Session, name: str, net: dict) -> str:
     return group_id
 
 
-def ensure_address(sess: boto3.Session, name: str) -> dict:
+def ensure_address(sess: boto3.Session, name: str, dep_id: str | None = None) -> dict:
     ec2 = sess.client("ec2")
-    found = ec2.describe_addresses(Filters=[_tag_filter(name)])["Addresses"]
+    found = ec2.describe_addresses(Filters=[_tag_filter(name, dep_id)])["Addresses"]
     if found:
         return {"id": found[0]["AllocationId"], "ip": found[0]["PublicIp"]}
-    made = ec2.allocate_address(Domain="vpc", TagSpecifications=_tags(name, "elastic-ip"))
+    made = ec2.allocate_address(Domain="vpc", TagSpecifications=_tags(name, "elastic-ip", dep_id))
     return {"id": made["AllocationId"], "ip": made["PublicIp"]}
 
 
-def upsert_record(sess: boto3.Session, zone_id: str, hostname: str, ip: str) -> None:
-    r53 = sess.client("route53")
-    change = r53.change_resource_record_sets(
-        HostedZoneId=zone_id,
-        ChangeBatch={
-            "Comment": "Bowtie controller endpoint (bowtie-mcp)",
-            "Changes": [
-                {
-                    "Action": "UPSERT",
-                    "ResourceRecordSet": {
-                        "Name": hostname,
-                        "Type": "A",
-                        "TTL": 60,
-                        "ResourceRecords": [{"Value": ip}],
-                    },
-                }
-            ],
-        },
-    )["ChangeInfo"]
-    r53.get_waiter("resource_record_sets_changed").wait(
-        Id=change["Id"], WaiterConfig={"Delay": 5, "MaxAttempts": 24}
-    )
-
-
-def delete_record(sess: boto3.Session, zone_id: str, hostname: str, ip: str) -> bool:
-    """Remove the record only if it still points at our address."""
-    r53 = sess.client("route53")
+def _record(r53, zone_id: str, hostname: str) -> dict | None:
     fqdn = hostname.rstrip(".") + "."
     found = r53.list_resource_record_sets(
         HostedZoneId=zone_id, StartRecordName=fqdn, StartRecordType="A", MaxItems="1"
     )["ResourceRecordSets"]
     for record in found:
-        values = [r["Value"] for r in record.get("ResourceRecords", [])]
-        if record["Name"] == fqdn and record["Type"] == "A" and values == [ip]:
-            r53.change_resource_record_sets(
-                HostedZoneId=zone_id,
-                ChangeBatch={"Changes": [{"Action": "DELETE", "ResourceRecordSet": record}]},
-            )
-            return True
+        if record["Name"] == fqdn and record["Type"] == "A":
+            return record
+    return None
+
+
+def create_record(sess: boto3.Session, zone_id: str, hostname: str, ip: str) -> bool:
+    """Add the A record. An existing record is never replaced: if one already
+    points at this address it is left as the user's own, and if it points
+    anywhere else the deployment stops. Returns True only when this call
+    created the record."""
+    r53 = sess.client("route53")
+    existing = _record(r53, zone_id, hostname)
+    if existing:
+        values = [r["Value"] for r in existing.get("ResourceRecords", [])]
+        if values == [ip]:
+            return False
+        raise AwsError(
+            f"{hostname} already has an A record in this zone, pointing somewhere else. It was "
+            "left alone. Remove that record or choose another hostname, then apply again."
+        )
+    try:
+        change = r53.change_resource_record_sets(
+            HostedZoneId=zone_id,
+            ChangeBatch={
+                "Comment": "Bowtie controller endpoint (bowtie-mcp)",
+                "Changes": [
+                    {
+                        # CREATE fails if a record appeared in the meantime.
+                        "Action": "CREATE",
+                        "ResourceRecordSet": {
+                            "Name": hostname,
+                            "Type": "A",
+                            "TTL": 60,
+                            "ResourceRecords": [{"Value": ip}],
+                        },
+                    }
+                ],
+            },
+        )["ChangeInfo"]
+    except ClientError as exc:
+        raise AwsError(f"The A record for {hostname} could not be created: {exc.response['Error']['Code']}.") from None
+    r53.get_waiter("resource_record_sets_changed").wait(
+        Id=change["Id"], WaiterConfig={"Delay": 5, "MaxAttempts": 24}
+    )
+    return True
+
+
+def delete_record(sess: boto3.Session, zone_id: str, hostname: str, ip: str) -> bool:
+    """Remove the record only if it still points at our address."""
+    r53 = sess.client("route53")
+    record = _record(r53, zone_id, hostname)
+    if record and [r["Value"] for r in record.get("ResourceRecords", [])] == [ip]:
+        r53.change_resource_record_sets(
+            HostedZoneId=zone_id,
+            ChangeBatch={"Changes": [{"Action": "DELETE", "ResourceRecordSet": record}]},
+        )
+        return True
     return False
 
 
-def find_instance(sess: boto3.Session, name: str) -> dict | None:
+def find_instance(sess: boto3.Session, name: str, dep_id: str | None = None) -> dict | None:
     found = sess.client("ec2").describe_instances(
         Filters=[
-            _tag_filter(name),
+            _tag_filter(name, dep_id),
             {"Name": "instance-state-name", "Values": ["pending", "running", "stopping", "stopped"]},
         ]
     )["Reservations"]
@@ -258,6 +289,7 @@ def launch(
     address: dict,
     instance_type: str,
     user_data: str,
+    dep_id: str | None = None,
 ) -> str:
     """Start the controller on its reserved address. Safe to call again.
 
@@ -266,13 +298,15 @@ def launch(
     outbound packet. The bowtie.direct option registers whatever address the
     controller first sees itself coming from, and never corrects it."""
     ec2 = sess.client("ec2")
-    existing = find_instance(sess, name)
+    existing = find_instance(sess, name, dep_id)
     if existing:
         instance_id = existing["InstanceId"]
     else:
-        interface_id = _ensure_interface(sess, name, net["subnet"], firewall_id)
+        interface_id = _ensure_interface(sess, name, net["subnet"], firewall_id, dep_id)
+        # The address is ours and not yet in use; it is never taken from
+        # something else it is attached to.
         ec2.associate_address(
-            AllocationId=address["id"], NetworkInterfaceId=interface_id, AllowReassociation=True
+            AllocationId=address["id"], NetworkInterfaceId=interface_id, AllowReassociation=False
         )
         instance_id = ec2.run_instances(
             ImageId=image["id"],
@@ -287,7 +321,7 @@ def launch(
                     "Ebs": {"VolumeSize": DISK_GB, "VolumeType": "gp3", "Encrypted": True},
                 }
             ],
-            TagSpecifications=_tags(name, "instance") + _tags(name, "volume"),
+            TagSpecifications=_tags(name, "instance", dep_id) + _tags(name, "volume", dep_id),
         )["Instances"][0]["InstanceId"]
     ec2.get_waiter("instance_running").wait(
         InstanceIds=[instance_id], WaiterConfig={"Delay": 3, "MaxAttempts": 40}
@@ -295,20 +329,22 @@ def launch(
     return instance_id
 
 
-def _ensure_interface(sess: boto3.Session, name: str, subnet_id: str, group_id: str) -> str:
+def _ensure_interface(sess: boto3.Session, name: str, subnet_id: str, group_id: str, dep_id: str | None) -> str:
     ec2 = sess.client("ec2")
-    found = ec2.describe_network_interfaces(Filters=[_tag_filter(name)])["NetworkInterfaces"]
+    found = ec2.describe_network_interfaces(Filters=[_tag_filter(name, dep_id)])["NetworkInterfaces"]
     if found:
         return found[0]["NetworkInterfaceId"]
     return ec2.create_network_interface(
         SubnetId=subnet_id,
         Groups=[group_id],
         Description=f"Bowtie controller {name}",
-        TagSpecifications=_tags(name, "network-interface"),
+        TagSpecifications=_tags(name, "network-interface", dep_id),
     )["NetworkInterface"]["NetworkInterfaceId"]
 
 
-def console_output(sess: boto3.Session, name: str, instance_id: str) -> str:
+def console_output(
+    sess: boto3.Session, name: str, instance_id: str, dep_id: str | None = None, zone: str | None = None
+) -> str:
     """What the instance has written to its serial console so far."""
     out = sess.client("ec2").get_console_output(InstanceId=instance_id, Latest=True)
     raw = out.get("Output") or ""
@@ -318,12 +354,22 @@ def console_output(sess: boto3.Session, name: str, instance_id: str) -> str:
         return raw
 
 
-def destroy(sess: boto3.Session, name: str, dns: dict | None = None) -> list[str]:
-    """Remove everything tagged for this deployment. Returns what was removed."""
+def destroy(
+    sess: boto3.Session, name: str, dns: dict | None = None, dep_id: str | None = None, zone: str | None = None
+) -> list[str]:
+    """Remove what this deployment created: the resources carrying its own
+    tag. The DNS record goes first, and only if this deployment created it,
+    so the name never points at an address that has been given up."""
     ec2 = sess.client("ec2")
     removed: list[str] = []
+    addresses = ec2.describe_addresses(Filters=[_tag_filter(name, dep_id)])["Addresses"]
 
-    instance = find_instance(sess, name)
+    if dns and dns.get("zone_id") and dns.get("created"):
+        for address in addresses:
+            if delete_record(sess, dns["zone_id"], dns["hostname"], address["PublicIp"]):
+                removed.append(f"DNS record {dns['hostname']}")
+
+    instance = find_instance(sess, name, dep_id)
     if instance:
         ec2.terminate_instances(InstanceIds=[instance["InstanceId"]])
         ec2.get_waiter("instance_terminated").wait(
@@ -331,18 +377,18 @@ def destroy(sess: boto3.Session, name: str, dns: dict | None = None) -> list[str
         )
         removed.append(f"instance {instance['InstanceId']}")
 
-    addresses = ec2.describe_addresses(Filters=[_tag_filter(name)])["Addresses"]
     for address in addresses:
-        if dns and dns.get("zone_id"):
-            if delete_record(sess, dns["zone_id"], dns["hostname"], address["PublicIp"]):
-                removed.append(f"DNS record {dns['hostname']}")
+        if not _ours(address, name, dep_id):
+            continue
         if address.get("AssociationId"):
             ec2.disassociate_address(AssociationId=address["AssociationId"])
         ec2.release_address(AllocationId=address["AllocationId"])
         removed.append(f"address {address['PublicIp']}")
 
     # The interface was made before the instance, so it outlives it.
-    for interface in ec2.describe_network_interfaces(Filters=[_tag_filter(name)])["NetworkInterfaces"]:
+    for interface in ec2.describe_network_interfaces(Filters=[_tag_filter(name, dep_id)])["NetworkInterfaces"]:
+        if not _ours(interface, name, dep_id):
+            continue
         for attempt in range(12):
             try:
                 ec2.delete_network_interface(NetworkInterfaceId=interface["NetworkInterfaceId"])
@@ -352,7 +398,9 @@ def destroy(sess: boto3.Session, name: str, dns: dict | None = None) -> list[str
                     raise
                 time.sleep(5)  # still detaching from the terminated instance
 
-    for group in ec2.describe_security_groups(Filters=[_tag_filter(name)])["SecurityGroups"]:
+    for group in ec2.describe_security_groups(Filters=[_tag_filter(name, dep_id)])["SecurityGroups"]:
+        if not _ours(group, name, dep_id):
+            continue
         for attempt in range(12):
             try:
                 ec2.delete_security_group(GroupId=group["GroupId"])

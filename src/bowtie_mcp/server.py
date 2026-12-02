@@ -7,27 +7,58 @@ register on the one server in app.py.
 
 from __future__ import annotations
 
+import asyncio
+import datetime
 import os
+import re
+import time
 import uuid
 from typing import Any
+from urllib.parse import urlsplit
 
+from bowtie_mcp import redact, validate
 from bowtie_mcp.app import app, stage
 from bowtie_mcp.client import ApiError, BowtieClient
-from bowtie_mcp.connection import Connection
+from bowtie_mcp.connection import Connection, resolve
 from bowtie_mcp.controller import scrub
+from bowtie_mcp.validate import Invalid
 
 ToolResult = dict[str, Any] | list[Any]
 
-_clients: dict[tuple[str, str], BowtieClient] = {}
+_clients: dict[str, BowtieClient] = {}
 # Automation and CI: carry out single-step changes at once instead of staging them.
 SKIP_CONFIRMATION = os.environ.get("BOWTIE_MCP_SKIP_CONFIRMATION", "").lower() == "true"
 
+# The only API client calls a staged change may make. apply_change refuses
+# anything else, whatever the stored record says.
+STAGED_CALLS = frozenset({
+    "upsert_user", "delete_user", "delete_device", "assign_device", "change_device_state",
+    "update_auth_decisions", "upsert_device_group", "add_devices_to_group",
+    "remove_devices_from_group", "delete_device_group", "upsert_dns_config", "delete_dns_config",
+    "upsert_collection", "add_collection_members", "remove_collection_members", "delete_collection",
+    "upsert_dns_block_list", "delete_dns_block_list", "toggle_threat_category",
+    "activate_threat_intel", "deactivate_threat_intel", "upsert_route_exclusion",
+    "delete_route_exclusion",
+})
+_MAX_LOG_WINDOW = 31 * 86400
+
 
 def _get_client(conn: Connection | None = None) -> BowtieClient:
-    """The API client for the chosen controller (see connection.py for how it is chosen)."""
-    client = BowtieClient(conn)
-    key = (client.connection.label, client.connection.base_url)
-    return _clients.setdefault(key, client)
+    """The API client for the chosen controller (see connection.py for how it
+    is chosen). A session is kept per Controller, user and credential: if any
+    of them changes, the old session is dropped and a new one signs in."""
+    conn = conn or resolve()
+    client = _clients.get(conn.session_key)
+    if client is None:
+        for key, old in list(_clients.items()):
+            if old.connection.label == conn.label:
+                _clients.pop(key, None)
+                try:
+                    asyncio.get_running_loop().create_task(old.close())
+                except RuntimeError:
+                    pass
+        client = _clients[conn.session_key] = BowtieClient(conn)
+    return client
 
 
 def _ok(data: ToolResult) -> ToolResult:
@@ -36,11 +67,50 @@ def _ok(data: ToolResult) -> ToolResult:
 
 
 def _error(tool: str, err: Exception) -> dict[str, Any]:
-    body: dict[str, Any] = {"tool": tool, "error": str(err)}
+    body: dict[str, Any] = {"tool": tool, "error": redact.text(validate.display(err, 300))}
     if isinstance(err, ApiError):
         body["status_code"] = err.status_code
         body["detail"] = err.detail
     return body
+
+
+def devices_touched(method: str, args: list) -> list[str]:
+    """The device ids a staged call approves, assigns or deletes."""
+    if method in ("assign_device", "delete_device"):
+        return [str(args[0])]
+    if method == "change_device_state":
+        return [str(item.get("id")) for item in args[0]]
+    return []
+
+
+def _time_range(start: str, end: str) -> tuple[str, str]:
+    """Start and end as epoch nanoseconds. Accepts RFC3339, epoch seconds or
+    nanoseconds, "now", and relative forms such as "24h" and "7d". A query
+    covers at most 31 days."""
+    now = time.time()
+
+    def parse(value: str) -> float:
+        value = str(value).strip()
+        if value == "now":
+            return now
+        relative = re.fullmatch(r"(\d{1,4})([dh])", value)
+        if relative:
+            return now - int(relative.group(1)) * (86400 if relative.group(2) == "d" else 3600)
+        if re.fullmatch(r"\d{10}", value):
+            return float(value)
+        if re.fullmatch(r"\d{19}", value):
+            return int(value) / 1e9
+        try:
+            return datetime.datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            raise Invalid('Times are RFC3339, "now", or relative such as "24h" or "7d".') from None
+
+    begin, finish = parse(start), parse(end)
+    if finish <= begin:
+        raise Invalid("The end time must be after the start time.")
+    if finish - begin > _MAX_LOG_WINDOW:
+        raise Invalid("A log query covers at most 31 days.")
+    return f"{int(begin)}000000000", f"{int(finish)}000000000"
 
 
 # ======================================================================
@@ -481,23 +551,8 @@ async def query_verdict_logs(
         protocol: Filter by protocol: "tcp", "udp", "icmp".
         limit: Max entries to return (default 500).
     """
-    # Convert relative times to RFC3339
-    import time
-    now = time.time()
-    if end == "now":
-        end_ts = f"{int(now)}000000000"
-    else:
-        end_ts = end
-    if start.endswith("d"):
-        days = int(start[:-1])
-        start_ts = f"{int(now - days * 86400)}000000000"
-    elif start.endswith("h"):
-        hours = int(start[:-1])
-        start_ts = f"{int(now - hours * 3600)}000000000"
-    else:
-        start_ts = start
-
     try:
+        start_ts, end_ts = _time_range(start, end)
         result = await _get_client().query_verdict_logs(
             start_ts,
             end_ts,
@@ -534,24 +589,10 @@ async def get_verdict_summary(
         end: End time — RFC3339 or "now".
         limit: Max raw entries to analyze (default 5000).
     """
-    import time
     from collections import Counter
 
-    now = time.time()
-    if end == "now":
-        end_ts = f"{int(now)}000000000"
-    else:
-        end_ts = end
-    if start.endswith("d"):
-        days = int(start[:-1])
-        start_ts = f"{int(now - days * 86400)}000000000"
-    elif start.endswith("h"):
-        hours = int(start[:-1])
-        start_ts = f"{int(now - hours * 3600)}000000000"
-    else:
-        start_ts = start
-
     try:
+        start_ts, end_ts = _time_range(start, end)
         # Check logging status to warn about gaps
         logging_status = await _check_verdict_logging_status()
 
@@ -645,22 +686,8 @@ async def query_dns_logs(
         category: Filter by threat category (e.g., "malware/callhome").
         limit: Max entries to return (default 500).
     """
-    import time
-    now = time.time()
-    if end == "now":
-        end_ts = f"{int(now)}000000000"
-    else:
-        end_ts = end
-    if start.endswith("d"):
-        days = int(start[:-1])
-        start_ts = f"{int(now - days * 86400)}000000000"
-    elif start.endswith("h"):
-        hours = int(start[:-1])
-        start_ts = f"{int(now - hours * 3600)}000000000"
-    else:
-        start_ts = start
-
     try:
+        start_ts, end_ts = _time_range(start, end)
         result = await _get_client().query_dns_logs(
             start_ts,
             end_ts,
@@ -698,17 +725,22 @@ async def _change(
     try:
         client = _get_client()
         if SKIP_CONFIRMATION:
+            for device_id in devices_touched(method, args):
+                await _refuse_controller(device_id, client)
             return _ok(await getattr(client, method)(*args))
-        return stage(client.connection, tool_name, action, details, [method, args], warnings)
+        return stage(client.connection, tool_name, action, scrub(details), [[method, args]], warnings)
     except Exception as e:
         return _error(tool_name, e)
 
 
-async def _refuse_controller(device_id: str) -> None:
-    """Controllers show up in the device list. They are never assigned to a
-    user or deleted through these tools."""
-    found = await _get_client().get_device(device_id)
-    device = found.get("device", found) if isinstance(found, dict) else {}
+async def _refuse_controller(device_id: str, client: BowtieClient | None = None) -> None:
+    """Controllers show up in the device list. They are never approved,
+    assigned to a user or deleted through these tools. A device that cannot
+    be read is refused as well."""
+    found = await (client or _get_client()).get_device(device_id)
+    device = found.get("device", found) if isinstance(found, dict) else None
+    if not isinstance(device, dict) or not device.get("id"):
+        raise ValueError("That device could not be read from the Controller, so it was left alone.")
     if device.get("controller_id") or "controller" in str(device.get("device_os", "")).lower():
         raise ValueError(
             "That device is a controller. Controllers are not assigned to users or deleted from here."
@@ -1080,9 +1112,14 @@ async def upsert_dns_block_list(
         override_to_allow: Domains to allow even if on the list.
     """
     data: dict[str, Any] = {"name": name}
+    warnings = []
     if block_list_id:
         data["id"] = block_list_id
     if upstream:
+        parts = urlsplit(upstream)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            return _error("upsert_dns_block_list", Invalid("upstream must be an http or https address."))
+        warnings.append(f"The Controller will download this list from {validate.display(parts.hostname, 80)}.")
         data["upstream"] = upstream
     if contents:
         data["contents"] = contents
@@ -1090,7 +1127,7 @@ async def upsert_dns_block_list(
         data["override_to_allow"] = override_to_allow
 
     action = "update DNS block list" if block_list_id else "create DNS block list"
-    return await _change("upsert_dns_block_list", action, data, "upsert_dns_block_list", [data])
+    return await _change("upsert_dns_block_list", action, data, "upsert_dns_block_list", [data], warnings)
 
 
 @app.tool()
@@ -1203,6 +1240,9 @@ async def delete_route_exclusion(exclusion_id: str) -> ToolResult:
 def onboard_team(team_name: str, resource_descriptions: str, access_action: str = "Accept") -> str:
     """Guide the user through onboarding a team: create a user group, define resources,
     create a resource group, and set up a policy granting access."""
+    team_name = validate.display(team_name, 300)
+    resource_descriptions = validate.display(resource_descriptions, 300)
+    access_action = validate.display(access_action, 300)
     return f"""You are helping an admin onboard the "{team_name}" team in Bowtie.
 
 Follow these steps using the available tools:
@@ -1244,7 +1284,8 @@ def audit_policies() -> str:
 @app.prompt()
 def troubleshoot_access(target: str, user_or_device_id: str | None = None) -> str:
     """Troubleshoot why a user/device can or cannot access a destination."""
-    context = f' for user/device "{user_or_device_id}"' if user_or_device_id else ""
+    target = validate.display(target, 300)
+    context = f' for user/device "{validate.display(user_or_device_id, 80)}"' if user_or_device_id else ""
     return f"""You are troubleshooting network access to "{target}"{context}.
 
 Follow these diagnostic steps:
@@ -1287,6 +1328,7 @@ def analyze_traffic(time_range: str = "7d") -> str:
     """Analyze policy verdict logs to recommend new or improved policies.
     Identifies dropped traffic that may need Allow policies, overly broad
     rules that could be tightened, and unusual traffic patterns."""
+    time_range = validate.display(time_range, 300)
     return f"""You are analyzing network traffic patterns to recommend policy changes for a Bowtie cluster.
 
 IMPORTANT guidelines:

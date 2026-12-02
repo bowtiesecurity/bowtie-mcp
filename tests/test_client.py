@@ -61,10 +61,10 @@ class TestUsers:
     @pytest.mark.asyncio
     async def test_get_user(self, client, httpx_mock):
         httpx_mock.add_response(
-            url="https://bt0.test.example.com/-net/api/v0/user/abc-123",
-            json={"id": "abc-123", "name": "Bob"},
+            url="https://bt0.test.example.com/-net/api/v0/user/11111111-1111-4111-8111-111111111111",
+            json={"id": "11111111-1111-4111-8111-111111111111", "name": "Bob"},
         )
-        result = await client.get_user("abc-123")
+        result = await client.get_user("11111111-1111-4111-8111-111111111111")
         assert result["name"] == "Bob"
 
     @pytest.mark.asyncio
@@ -79,10 +79,10 @@ class TestUsers:
     @pytest.mark.asyncio
     async def test_delete_user_204(self, client, httpx_mock):
         httpx_mock.add_response(
-            url="https://bt0.test.example.com/-net/api/v0/user/abc-123",
+            url="https://bt0.test.example.com/-net/api/v0/user/11111111-1111-4111-8111-111111111111",
             status_code=204,
         )
-        result = await client.delete_user("abc-123")
+        result = await client.delete_user("11111111-1111-4111-8111-111111111111")
         assert result["ok"] is True
 
 
@@ -142,12 +142,12 @@ class TestErrors:
     @pytest.mark.asyncio
     async def test_404_raises_api_error(self, client, httpx_mock):
         httpx_mock.add_response(
-            url="https://bt0.test.example.com/-net/api/v0/user/nonexistent",
+            url="https://bt0.test.example.com/-net/api/v0/user/22222222-2222-4222-8222-222222222222",
             status_code=404,
             text="Not Found",
         )
         with pytest.raises(ApiError) as exc:
-            await client.get_user("nonexistent")
+            await client.get_user("22222222-2222-4222-8222-222222222222")
         assert exc.value.status_code == 404
 
     @pytest.mark.asyncio

@@ -62,7 +62,7 @@ src/bowtie_mcp/
 ├── bootstrap.py      # Settings applied the first time a new controller answers
 ├── wizard.py         # The setup wizard, for the bowtie.direct naming option
 ├── local_client.py   # Download, verify and install the Bowtie client on this computer; approve it
-└── state.py          # Deployment records, proposals, the change record, secrets
+├── state.py          # Deployment records, proposals, the change record, secrets
 ```
 
 - **`client.py`** is a thin HTTP wrapper. No business logic — just auth and request/response handling.
@@ -73,8 +73,19 @@ src/bowtie_mcp/
 
 Nothing a tool does on first call changes the controller. A write tool returns a `change_id` and a preview; `apply_change` carries it out and appends to the local change record.
 
-- Rule, destination, resource, user-group and device-approval changes go through `propose_change` in `access_tools.py`. Add new kinds in `policy.py`.
-- Any other write is one API call, staged with `_change()` in `server.py`.
+- Rule, destination, resource, user-group and device-approval changes go through `propose_change` in `access_tools.py`. Add new kinds in `policy.py`, and add the route to `_STEP_ROUTES` there.
+- Any other write is one API call, staged with `_change()` in `server.py`. The client method must be listed in `STAGED_CALLS`.
+- A staged record is bound to one Controller address and one signed-in user, is removed from the store before it runs, and lapses after 30 minutes.
+
+## Rules for anything that arrives from outside
+
+Tool arguments, Controller answers, download metadata, environment variables and files on disk are all input.
+
+- Parse it with `validate.py` before it goes into a URL path, a query, a file name or a command: `object_id()` for ids, `origin()` and `hostname()` for addresses.
+- Never build a script or a shell string from it. The administrator step in `local_client.py` is fixed text that takes its values as arguments.
+- Show text written by other people through `validate.display()`.
+- Return results through `scrub()`, and register any credential you handle with `redact.remember()`.
+- Raw output (console text, installer messages, response bodies) goes to `state.diagnostic()`, never into a tool result.
 
 ## Adding a New Tool
 

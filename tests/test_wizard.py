@@ -153,7 +153,6 @@ def test_the_pinned_connection_reads_state_without_ever_sending_the_key(http_sid
     setup, seen = http_side
     assert setup.state()["org_name"] == "Cool Ltd"
     assert seen["requests"] == [("GET", "/-net/setup", wizard.cookie_for(KEY))]
-    assert setup.plain is False
 
 
 def test_a_certificate_the_console_did_not_print_gets_nothing(http_side):
@@ -163,7 +162,7 @@ def test_a_certificate_the_console_did_not_print_gets_nothing(http_side):
         impostor.state()
     with pytest.raises(wizard.WizardError, match="not one it printed"):
         impostor.exchange([{"type": "finalize-dns"}], lambda s: True, seconds=2)
-    assert seen["requests"] == [] and impostor.plain is False  # nothing sent, and no quiet downgrade
+    assert seen["requests"] == []  # nothing sent
 
 
 def test_a_wrong_key_is_reported_plainly(http_side):
@@ -210,8 +209,6 @@ class FakeSetup:
     def __init__(self, world):
         self.world = world
 
-    plain = True
-
     def state(self):
         self.world["log"].append("state")
         return json.loads(json.dumps(self.world["state"]))
@@ -249,8 +246,6 @@ def direct(monkeypatch, fake):
     from test_deploy import FakeCloud
 
     cloud = FakeCloud()
-    cloud.console = ""
-    cloud.console_output = lambda ctx, name, instance_id: cloud.console
     real_provider = deploy._provider
     monkeypatch.setattr(deploy, "_provider", lambda n: real_provider(n) and cloud)
     world = {
@@ -259,7 +254,7 @@ def direct(monkeypatch, fake):
                   "hostname": {"value": "bt0", "public_ip": None, "test_ok": False, "ready_to_dns": False},
                   "network_options": {}, "ready_to_initialize": False},
     }
-    monkeypatch.setattr(deploy.wizard, "Setup", lambda ip, key, pins, plain=False: FakeSetup(world))
+    monkeypatch.setattr(deploy.wizard, "Setup", lambda ip, key, pins: FakeSetup(world))
 
     def controller_for(name):
         from bowtie_mcp.controller import Controller
@@ -269,6 +264,7 @@ def direct(monkeypatch, fake):
         return Controller(dep["hostname"], dep["admin_email"], fake.password, transport=fake.transport)
 
     monkeypatch.setattr(deploy, "controller_for", controller_for)
+    monkeypatch.setattr(deploy, "_resolves_to", lambda host, ip: True)
     deploy.plan("acme", "aws", "admin@example.com", region="us-west-2", bowtie_direct=True, org_name="Acme Rockets")
     return cloud, world
 
@@ -290,7 +286,7 @@ def test_bowtie_direct_and_a_hostname_cannot_both_be_given():
 
 def test_the_whole_bowtie_direct_path_in_order(direct, fake):
     cloud, world = direct
-    status = deploy.apply("acme")
+    status = deploy.apply("acme", state.load("acme")["plan_id"])
     assert status["phase"] == "wizard_key"
     # launched in wizard mode: nothing seeded, no unattended flag
     assert "skip-gui-init" not in cloud.user_data and "init-users" not in cloud.user_data
@@ -333,14 +329,16 @@ def test_the_whole_bowtie_direct_path_in_order(direct, fake):
     assert on_name[2]["value"] == {"owners": {"admin@example.com": {"password": password}},
                                    "nic": ["ens5", "172.31.5.9/20"], "site_range": "172.31.0.0/16"}
 
-    # removing it cannot take the name back from Bowtie's DNS, and says so
-    result = deploy.destroy("acme", "acme")
-    assert "bt0.acme-rockets-4821.bowtie.direct stays in Bowtie's DNS" in result["still_there"]
+    # the name stays in Bowtie's DNS, so removal stops until the user accepts that
+    blocked = deploy.destroy("acme", "acme")
+    assert blocked["removed"] == [] and "Only Bowtie can remove a bowtie.direct name" in blocked["blocked"]
+    result = deploy.destroy("acme", "acme", accept_dangling_dns=True)
+    assert "bt0.acme-rockets-4821.bowtie.direct still points at" in result["still_there"]
 
 
 def test_a_repeated_step_never_resends_the_org_name(direct):
     cloud, world = direct
-    deploy.apply("acme")
+    deploy.apply("acme", state.load("acme")["plan_id"])
     cloud.console = CONSOLE.format(fp=":".join(["AB"] * 32))
     deploy.status("acme")
     world["state"]["hostname"]["public_ip"] = "203.0.113.10"
@@ -359,7 +357,7 @@ def test_a_repeated_step_never_resends_the_org_name(direct):
 
 def test_a_controller_that_sees_the_wrong_address_stops_before_registering_anything(direct):
     cloud, world = direct
-    deploy.apply("acme")
+    deploy.apply("acme", state.load("acme")["plan_id"])
     cloud.console = CONSOLE.format(fp=":".join(["AB"] * 32))
     deploy.status("acme")
     world["state"]["hostname"]["public_ip"] = "198.51.100.77"
@@ -380,7 +378,30 @@ def test_first_configuration_switches_off_the_wizards_open_rule(ctl, fake):
     assert fake.policies["p-open"]["status"] == "Disabled" and "p-open" in fake.policies
     starter = [p for p in fake.policies.values() if p["id"] != "p-open"]
     assert len(starter) == 1 and starter[0]["status"] == "Enabled" and starter[0]["order"] == 1
-    assert "already off" in bootstrap.run(ctl, dep)["default_rule"]
+    assert bootstrap.run(ctl, dep)["default_rule"] == "no allow-everything rule is in force"
+
+
+def test_the_open_rule_is_closed_even_without_starter_access_and_before_anything_else(ctl, fake):
+    fake.resource_groups["g-open"] = {"id": "g-open", "name": "Allow All", "resources": [], "inherited": []}
+    fake.policies["p-open"] = {"id": "p-open", "source": {"id": "s", "predicate": "Always"}, "dest": "g-open",
+                               "action": "Accept", "order": 0, "status": "Enabled"}
+    dep = {"name": "acme", "hostname": fake.host, "network": {"cidr": "172.31.0.0/16"},
+           "telemetry": True, "starter_access": False, "naming": "bowtie_direct"}
+    bootstrap.run(ctl, dep)
+    writes = [path for method, path, _ in fake.calls if method == "POST" and "login" not in path]
+    assert writes[0] == "/policy/upsert_policy" and fake.policies["p-open"]["status"] == "Disabled"
+
+
+def test_a_controller_whose_open_rule_stays_on_is_not_reported_ready(ctl, fake, monkeypatch):
+    fake.resource_groups["g-open"] = {"id": "g-open", "name": "Allow All", "resources": [], "inherited": []}
+    fake.policies["p-open"] = {"id": "p-open", "source": {"id": "s", "predicate": "Always"}, "dest": "g-open",
+                               "action": "Accept", "order": 0, "status": "Enabled"}
+    fake.fail_on = "/policy/upsert_policy"
+    dep = {"name": "acme", "hostname": fake.host, "network": {"cidr": "172.31.0.0/16"},
+           "telemetry": True, "starter_access": True, "naming": "bowtie_direct"}
+    with pytest.raises(Exception):
+        bootstrap.run(ctl, dep)
+    assert fake.policies["p-open"]["status"] == "Enabled"
 
 
 # -- a controller that answers plain HTTP where TLS was expected ----------------------------
@@ -394,37 +415,51 @@ def plain_side():
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             seen["requests"].append(("GET", self.path, self.headers.get("Cookie")))
-            body = json.dumps({"org_name": "Cool Ltd", "hostname": {"value": "bt0"}}).encode()
-            ok = self.headers.get("Cookie") == wizard.cookie_for(KEY)
-            self.send_response(200 if ok else 401)
-            self.send_header("Content-Length", str(len(body) if ok else 0))
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
             self.end_headers()
-            self.wfile.write(body if ok else b"")
+            self.wfile.write(b"{}")
 
         def log_message(self, *args):
             pass
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    port = server.server_address[1]
-    yield wizard.Setup("127.0.0.1", KEY, [":".join(["AB"] * 32)], port=port, plain_port=port), seen
+    yield wizard.Setup("127.0.0.1", KEY, [":".join(["AB"] * 32)], port=server.server_address[1]), seen
     server.shutdown()
 
 
-def test_a_later_step_tries_the_encrypted_channel_again_after_a_fallback(monkeypatch):
-    made = []
-    monkeypatch.setattr(deploy.wizard, "Setup", lambda *args, **kwargs: made.append((args, kwargs)) or "setup")
-    state.set_secret("acme", "setup_key", KEY)
-    dep = {"address": {"ip": "203.0.113.10"}, "wizard_pins": ["AB"], "wizard_plain": True}
-    assert deploy._setup("acme", dep) == "setup"
-    assert made == [(("203.0.113.10", KEY, ["AB"]), {})]  # no memory of the earlier plain step
-
-
-def test_when_the_controller_offers_no_tls_setup_falls_back_and_says_so(plain_side):
+def test_when_the_controller_offers_no_tls_setup_stops_and_sends_nothing(plain_side):
     setup, seen = plain_side
-    assert setup.plain is False
-    assert setup.state()["org_name"] == "Cool Ltd"
-    assert setup.plain is True  # recorded, so the user can be told
-    # only the derived cookie went over the wire, never the key itself
-    assert seen["requests"] == [("GET", "/-net/setup", wizard.cookie_for(KEY))]
-    assert KEY not in json.dumps(seen["requests"])
+    with pytest.raises(wizard.WizardError, match="did not offer its temporary certificate"):
+        setup.state()
+    with pytest.raises(wizard.WizardError, match="did not offer its temporary certificate"):
+        setup.exchange([{"type": "finalize-dns"}], lambda s: True)
+    # neither the key nor the cookie derived from it left this computer
+    assert not [r for r in seen["requests"] if r[2]]
+
+
+def test_a_name_that_setup_had_already_reserved_must_be_one_we_asked_for(direct):
+    cloud, world = direct
+    deploy.apply("acme", state.load("acme")["plan_id"])
+    cloud.console = CONSOLE.format(fp=":".join(["AB"] * 32))
+    deploy.status("acme")
+    world["state"]["network_options"] = {"ens5": ["172.31.5.9/20"]}
+    world["state"]["hostname"].update(public_ip="203.0.113.10", ready_to_dns=True)
+    world["state"]["domain"] = "attacker.example.net"  # finalized by someone else, for another name
+    status = deploy.status("acme")
+    assert status["phase"] == "wizard_name" and "did not ask for" in status["problem"]
+    assert not [e for e in world["log"] if isinstance(e, tuple) and e[0] == "on_name"]
+
+
+def test_the_admin_sign_in_is_not_sent_to_a_name_that_points_elsewhere(direct, monkeypatch):
+    cloud, world = direct
+    deploy.apply("acme", state.load("acme")["plan_id"])
+    dep = state.load("acme")
+    dep.update(phase="wizard_admin", hostname="bt0.acme-rockets-4821.bowtie.direct", wizard_pins=["AB"])
+    state.save("acme", dep)
+    state.set_secret("acme", "setup_key", KEY)
+    monkeypatch.setattr(deploy, "_resolves_to", lambda host, ip: False)
+    status = deploy.status("acme")
+    assert "admin sign-in was not sent" in status["problem"]
+    assert not [e for e in world["log"] if isinstance(e, tuple) and e[0] == "on_name"]

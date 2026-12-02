@@ -81,11 +81,12 @@ uvx bowtie-mcp connect prod --url https://bt0.example.com --email admin@example.
 
 | Variable | Description |
 |---|---|
-| `BOWTIE_HOST` | Controller HTTPS endpoint (e.g., `https://bt0.example.com`) |
+| `BOWTIE_HOST` | Controller address, `https://` only (e.g., `https://bt0.example.com`) |
 | `BOWTIE_USERNAME`, `BOWTIE_PASSWORD` | A local admin's email and password |
 | `BOWTIE_API_KEY_ID`, `BOWTIE_API_KEY_SECRET` | An API key, instead of a password. Today's controllers accept API keys only for device approval, so most tools need the password. |
 | `BOWTIE_MCP_DEPLOYMENT` | The name of a stored deployment to use, when more than one is set up |
 | `BOWTIE_MCP_SKIP_CONFIRMATION` | Set to `true` to carry out single-object changes at once (see below) |
+| `BOWTIE_MCP_HTTP_TOKEN` | The token every request must carry in HTTP mode (see below) |
 
 ```bash
 claude mcp add bowtie \
@@ -105,15 +106,20 @@ Anything that spends money or changes your network is two calls. The first chang
 
 | First call (changes nothing) | Second call |
 |---|---|
-| `plan_deployment` lists every cloud resource, the cost and what Bowtie receives | `apply_deployment` |
+| `plan_deployment` lists every cloud resource, the cost and what Bowtie receives, and returns a `plan_id` | `apply_deployment` with that `plan_id` |
 | `propose_change` checks a whole set of rule changes and shows before and after | `apply_change` |
+| `enroll_this_device` finds this computer on the Controller by its tunnel key | `apply_change` |
 | Any other write tool (`upsert_dns_config`, `upsert_user`, ...) returns a `change_id` and a preview | `apply_change` |
 
-So an MCP client can be told to allow everything except four tools, and ask you only for those: `apply_deployment`, `apply_change`, `destroy_deployment` and `install_client`.
+So an MCP client can be told to allow everything except four tools, and ask you only for those: `apply_deployment`, `apply_change`, `destroy_deployment` and `install_client`. Agreeing to a plan covers what the plan lists, including the settings `deployment_status` makes when the new Controller first answers.
 
-`propose_change` is the way to change access. It takes names instead of ids, accepts changes in any order, refuses a rule that points at something that does not exist, warns when a change takes access away or opens a very large network, and `apply_change` refuses to run it if the controller changed in the meantime. Every applied change is written to a record on your computer (`recent_changes`), because the controller keeps none for rule edits.
+A change can be applied once, only on the Controller and as the user it was made for, and only within 30 minutes. A plan can be applied only by its own `plan_id`, so a plan made later cannot be applied in its place.
 
-For automation and CI, `BOWTIE_MCP_SKIP_CONFIRMATION=true` makes the single-object write tools act at once. `propose_change` and deployments stay two steps.
+`propose_change` is the way to change access. It takes names instead of ids, accepts changes in any order, refuses a rule that points at something that does not exist, warns when a change takes access away or opens a very large network, and `apply_change` refuses to run it if the Controller's rules, users, groups or devices changed in the meantime. Every applied change is written to a record on your computer (`recent_changes`), because the Controller keeps none for rule edits.
+
+These prompts come from your MCP client. The server cannot see whether a person approved a call, so keep those four tools on "ask every time".
+
+For automation and CI, `BOWTIE_MCP_SKIP_CONFIRMATION=true` makes the single-object write tools act at once. `propose_change`, enrollment and deployments stay two steps.
 
 ## Tools
 
@@ -122,9 +128,9 @@ For automation and CI, `BOWTIE_MCP_SKIP_CONFIRMATION=true` makes the single-obje
 | Tool | What it does |
 |---|---|
 | `check_prerequisites`, `plan_deployment` | Read-only. The plan lists what would be created and what it costs. |
-| `apply_deployment`, `deployment_status`, `deployment_console` | Create the planned resources and follow the boot. |
-| `destroy_deployment` | Delete them. Needs the name repeated. |
-| `install_client`, `enroll_this_device` | Install the client on this computer (the OS asks for admin rights) and approve it. |
+| `apply_deployment`, `deployment_status` | Create the planned resources and follow the boot. |
+| `destroy_deployment` | Delete them. Needs the name repeated. Stops if a DNS record it did not create still points at the address. |
+| `install_client`, `enroll_this_device` | Install the client on this computer (the OS asks for admin rights) and prepare its approval. |
 | `list_deployments` | Controllers this computer knows about. |
 
 **Access**
@@ -154,11 +160,13 @@ For automation and CI, `BOWTIE_MCP_SKIP_CONFIRMATION=true` makes the single-obje
 ## Naming a new controller
 
 - **Your own domain (default).** If the hostname is in a Route 53 or Cloud DNS zone in the same account, the record is created for you. Otherwise you add one A record and the deployment carries on when it resolves.
-- **bowtie.direct (opt-in).** No DNS work; Bowtie assigns `bt0.<org>-NNNN.bowtie.direct`. This sends the hostname, public IP and organization name to Bowtie, and the controller asks api.ipify.org for its own address. The plan says so before anything is created. Removing the deployment cannot remove the name from Bowtie's DNS.
+- **bowtie.direct (opt-in).** No DNS work; Bowtie assigns `bt0.<org>-NNNN.bowtie.direct`. This sends the hostname, public IP and organization name to Bowtie, and the controller asks api.ipify.org for its own address. The plan says so before anything is created. The first setup steps go only over a connection pinned to the certificate the controller prints on its own console; if the controller does not offer it, setup stops and you are asked to use your own domain. Bowtie's DNS keeps the name after the deployment is removed, so removal asks you to accept that first.
+
+An existing DNS record is never replaced. If the hostname already has an A record pointing somewhere else, the deployment stops and tells you.
 
 ## What Bowtie receives
 
-- From this server: nothing. The controller image is looked up in your own cloud account. The client installer is an anonymous download, checked against its published SHA-256.
+- From this server: nothing. The controller image is looked up in your own cloud account. The client installer is an anonymous download. It is installed only if it matches its published SHA-256 and carries Bowtie's own signature (Apple Developer ID, Windows code signing, or Bowtie's Linux release key).
 - From a controller it deploys: what every Bowtie controller sends by default. The licence check from first boot (organization name, domain, controller address), and usage telemetry: organization and controller details, version and uptime, counts of devices by operating system, users, groups, rules and sites, and network and database health figures. No traffic content. Ask for telemetry off and it is switched off right after boot; one report may go out first.
 - With the bowtie.direct option: also the items listed above.
 
@@ -169,18 +177,28 @@ Your AI provider sees what the tools return.
 For clients that connect over HTTP instead of starting a local process:
 
 ```bash
-uvx bowtie-mcp --transport streamable-http --port 8080
+BOWTIE_MCP_HTTP_TOKEN="$(openssl rand -hex 32)" uvx bowtie-mcp --transport streamable-http --port 8080
 ```
 
-This listens on `127.0.0.1:8080` and serves Streamable HTTP at `http://127.0.0.1:8080/mcp`. Legacy SSE is `--transport sse`, at `/sse`. There is no sign-in on these endpoints, so keep them on this computer.
+This listens on `127.0.0.1:8080` and serves Streamable HTTP at `http://127.0.0.1:8080/mcp`. Legacy SSE is `--transport sse`, at `/sse`. Every request must carry `Authorization: Bearer <token>`; without it nothing can be listed or called. If you set no token, one is made for the run and printed where you started the server. Stdio remains the recommended way to run it.
 
 ## Limits
 
 - Signing in is with a local admin's password, because controller API keys cover only device approval today.
 - A dry run of a rule change is worked out here, not by the controller.
+- Approval prompts are your MCP client's. The server binds each apply to exactly what was shown, but it cannot tell whether a person or the model answered.
 - No Azure. Linux client packages are x86_64 only.
 - A computer's client belongs to one organization. If it is already set up for another controller, `install_client` changes nothing and says so.
-- The tool list is long (70). Clients that load every tool up front may need some switched off.
+- If these tools cannot read this computer's tunnel key, `enroll_this_device` approves nothing and asks you to approve the device in the Controller's web console.
+- The tool list is long (69). Clients that load every tool up front may need some switched off.
+
+## Diagnostics
+
+Raw output never goes back to the model. Installer messages are kept in `~/.bowtie-mcp/diagnostics.log`, and a deployment's serial console can be read with `uvx bowtie-mcp console <name>` in your own terminal.
+
+## Pinning
+
+`uvx bowtie-mcp` runs the newest release. To stay on one you have reviewed, name it: `uvx bowtie-mcp==0.2.1`. `requirements/runtime.txt` lists every dependency with its hash for `pip install --require-hashes`.
 
 ## Development
 
@@ -191,7 +209,7 @@ pip install -e ".[dev]"
 pytest
 ```
 
-State lives in `~/.bowtie-mcp` (override with `BOWTIE_MCP_HOME`; `BOWTIE_MCP_SECRETS=file` keeps secrets out of the keychain). See [CONTRIBUTING.md](CONTRIBUTING.md) for the layout and [TESTED.md](TESTED.md) for what has been run against real infrastructure.
+State lives in `~/.bowtie-mcp` (override with `BOWTIE_MCP_HOME`; `BOWTIE_MCP_SECRETS=file` keeps secrets out of the keychain). See [CONTRIBUTING.md](CONTRIBUTING.md) for the layout, [TESTED.md](TESTED.md) for what has been run against real infrastructure, and [SECURITY.md](SECURITY.md) to report a vulnerability.
 
 ## License
 

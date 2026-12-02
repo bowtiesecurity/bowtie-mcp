@@ -12,32 +12,28 @@ from typing import Any
 
 import httpx
 
+from . import redact
+from .redact import scrub  # noqa: F401  (re-exported: the tools import it from here)
+from .validate import display
+
 API = "/-net/api/v0"
 _SESSION_SECONDS = 15 * 60
 
-# Keys whose values never go back to the model.
-_SECRET_MARKERS = ("secret", "password", "psk", "private", "token", "hash", "credential")
-
 
 class ControllerError(Exception):
-    pass
+    """A Controller refused or failed a request. The message never carries the
+    raw response: only the status and a short, cleaned excerpt."""
+
+    def __init__(self, message: str, status: int | None = None):
+        super().__init__(message)
+        self.status = status
 
 
-def scrub(value: Any) -> Any:
-    """Drop secret-looking fields from anything returned to the agent."""
-    if isinstance(value, dict):
-        return {
-            k: ("<hidden>" if _is_secret(k) and v not in (None, "", [], {}) else scrub(v))
-            for k, v in value.items()
-        }
-    if isinstance(value, list):
-        return [scrub(v) for v in value]
-    return value
-
-
-def _is_secret(key: str) -> bool:
-    key = key.lower()
-    return any(marker in key for marker in _SECRET_MARKERS)
+def said(body: str) -> str:
+    """What a Controller answered, cut down for display: one line, no control
+    characters, no credential this process knows, at most 160 characters."""
+    excerpt = display(redact.text(body or ""), 160)
+    return f' The Controller said: "{excerpt}"' if excerpt else ""
 
 
 class Controller:
@@ -56,6 +52,9 @@ class Controller:
         self._password = password
         self._api_key = api_key
         self._logged_in_at = 0.0
+        redact.remember(password)
+        if api_key:
+            redact.remember(api_key[1])
         self._http = httpx.Client(
             base_url=base_url or f"https://{host}",
             timeout=30,
@@ -94,8 +93,11 @@ class Controller:
         if resp.status_code not in (200, 303) or "user" not in self._http.cookies:
             raise ControllerError(
                 f"Sign-in to {self.host} failed (HTTP {resp.status_code}). "
-                "Check the admin email and password stored for this deployment."
+                "Check the admin email and password stored for this deployment.",
+                resp.status_code,
             )
+        for cookie in self._http.cookies.jar:
+            redact.remember(cookie.value)
         self._logged_in_at = time.monotonic()
 
     def _ensure_session(self) -> None:
@@ -109,8 +111,10 @@ class Controller:
             self.login()
             resp = self._send(method, path, body, params)
         if resp.status_code >= 400:
-            detail = resp.text.strip()[:300]
-            raise ControllerError(f"{method} {path} returned HTTP {resp.status_code}: {detail}")
+            raise ControllerError(
+                f"{method} {display(path, 80)} returned HTTP {resp.status_code}.{said(resp.text)}",
+                resp.status_code,
+            )
         if not resp.content:
             return None
         try:

@@ -9,22 +9,83 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import hmac
 import json
+import os
+import secrets
 import sys
 from collections.abc import Sequence
+from urllib.parse import urlsplit
 
-from bowtie_mcp import deploy, state
+from bowtie_mcp import deploy, local_client, state, validate
 from bowtie_mcp.connection import NoController
 from bowtie_mcp.controller import Controller, ControllerError
 from bowtie_mcp.server import app
 
 
-def _serve(args) -> None:
+class RequireToken:
+    """Refuses every HTTP request that does not carry the server's token.
+    Checked before anything reaches the MCP server, so no tool can be listed
+    or called without it."""
+
+    def __init__(self, inner, token: str):
+        self.inner = inner
+        self.expected = f"Bearer {token}".encode()
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] in ("http", "websocket"):
+            given = dict(scope.get("headers") or []).get(b"authorization", b"")
+            if not hmac.compare_digest(given, self.expected):
+                if scope["type"] == "websocket":
+                    await send({"type": "websocket.close", "code": 1008})
+                    return
+                await send({
+                    "type": "http.response.start", "status": 401,
+                    "headers": [(b"content-type", b"text/plain"), (b"www-authenticate", b"Bearer")],
+                })
+                await send({"type": "http.response.body", "body": b"A token is required.\n"})
+                return
+        await self.inner(scope, receive, send)
+
+
+def http_app(transport: str, port: int, token: str):
+    """The HTTP form of the server: this computer only, exact Host and Origin,
+    and a token on every request."""
+    from mcp.server.transport_security import TransportSecuritySettings
+
+    security = TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=[f"127.0.0.1:{port}", f"localhost:{port}"],
+        allowed_origins=[f"http://127.0.0.1:{port}", f"http://localhost:{port}"],
+    )
+    if transport == "sse":
+        inner = app.sse_app(transport_security=security, host="127.0.0.1")
+    else:
+        inner = app.streamable_http_app(transport_security=security, host="127.0.0.1")
+    return RequireToken(inner, token)
+
+
+def _serve(args) -> int | None:
     if args.transport == "stdio":
         app.run(transport="stdio")
-        return
-    # HTTP transports listen on this computer only (127.0.0.1).
-    app.run(transport=args.transport, port=args.port)
+        return None
+    # These tools hold cloud and Controller credentials, so the HTTP forms
+    # never run without sign-in.
+    token = os.environ.get("BOWTIE_MCP_HTTP_TOKEN", "")
+    if token and len(token) < 32:
+        print("BOWTIE_MCP_HTTP_TOKEN must be at least 32 characters.", file=sys.stderr)
+        return 2
+    if not token:
+        token = secrets.token_urlsafe(32)
+        print(
+            "No BOWTIE_MCP_HTTP_TOKEN was set, so one was made for this run. Give it to your MCP "
+            f"client as the header:\n  Authorization: Bearer {token}",
+            file=sys.stderr,
+        )
+    import uvicorn
+
+    uvicorn.run(http_app(args.transport, args.port, token), host="127.0.0.1", port=args.port, log_level="warning")
+    return None
 
 
 def _show_login(args) -> int:
@@ -42,10 +103,18 @@ def _show_login(args) -> int:
 def _connect(args) -> int:
     """Attach a controller that already exists, so it can be managed."""
     state.check_name(args.name)
+    if args.name.startswith("env-"):
+        print('Names cannot start with "env-"; pick another name.', file=sys.stderr)
+        return 1
     if state.exists(args.name):
         print(f"A deployment named '{args.name}' already exists.", file=sys.stderr)
         return 1
-    host = args.url.replace("https://", "").strip("/").lower()
+    # Only https://hostname is kept: no path, port, query or fragment.
+    origin = urlsplit(validate.origin(args.url))
+    if origin.scheme != "https" or origin.port:
+        print("Give the Controller's address as https://hostname.", file=sys.stderr)
+        return 1
+    host = validate.hostname(origin.hostname)
     password = getpass.getpass(f"Password for {args.email} on {host}: ")
     ctl = Controller(host, args.email, password)
     try:
@@ -78,6 +147,22 @@ def _status(args) -> int:
     return 0
 
 
+def _console(args) -> int:
+    for line in deploy.console_tail(args.name, args.lines)["console"]:
+        print(line)
+    return 0
+
+
+def _install_client(args) -> int:
+    dep = state.load(args.name)
+    if dep.get("phase") != "ready":
+        print(f"Deployment '{args.name}' is not ready yet.", file=sys.stderr)
+        return 1
+    result = local_client.install(args.name, dep["hostname"], headless=args.headless)
+    print(json.dumps(result, indent=2))
+    return 0 if result.get("installed") else 1
+
+
 def _destroy(args) -> int:
     dep = state.load(args.name)
     what = "forget the stored sign-in for" if dep.get("cloud") == "existing" else "permanently delete the cloud resources of"
@@ -85,7 +170,14 @@ def _destroy(args) -> int:
     if typed != args.name:
         print("Names did not match; nothing was done.")
         return 1
-    print(json.dumps(deploy.destroy(args.name, typed), indent=2))
+    result = deploy.destroy(args.name, typed)
+    if result.get("blocked"):
+        print(result["blocked"].split(" To remove the deployment anyway")[0])
+        if input("Type 'leave it' to remove the deployment anyway: ") != "leave it":
+            print("Nothing was removed.")
+            return 1
+        result = deploy.destroy(args.name, typed, accept_dangling_dns=True)
+    print(json.dumps(result, indent=2))
     return 0
 
 
@@ -117,15 +209,23 @@ def main(argv: Sequence[str] | None = None) -> int | None:
     p = sub.add_parser("destroy", help="delete a deployment's cloud resources")
     p.add_argument("name")
     p.set_defaults(fn=_destroy)
+    p = sub.add_parser("console", help="print the end of a deployment's serial console to this terminal")
+    p.add_argument("name")
+    p.add_argument("--lines", type=int, default=60)
+    p.set_defaults(fn=_console)
+    p = sub.add_parser("install-client", help="install the Bowtie client on this computer for a deployment")
+    p.add_argument("name")
+    p.add_argument("--headless", action="store_true", help="the Linux package with no desktop tray")
+    p.set_defaults(fn=_install_client)
 
     args = parser.parse_args(argv)
     if args.command in (None, "serve"):
-        _serve(args)
-        return None
+        return _serve(args)
     try:
         return args.fn(args)
     except (
-        state.StateError, deploy.DeployError, ControllerError, deploy.WizardError, NoController, *deploy.CLOUD_ERRORS,
+        state.StateError, deploy.DeployError, ControllerError, deploy.WizardError, NoController,
+        validate.Invalid, local_client.ClientError, *deploy.CLOUD_ERRORS,
     ) as exc:
         print(str(exc), file=sys.stderr)
         return 1

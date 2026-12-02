@@ -189,32 +189,43 @@ def add_default_dns(ctl: Controller, deployment: str, hostname: str, domain: str
     return f"default DNS entry added for {domain}"
 
 
-def disable_open_rule(ctl: Controller) -> str:
-    """The setup wizard creates one rule that lets every approved device reach
-    everything. Switch it off, leaving it in place to be re-enabled."""
-    rules = ctl.get("/policy") or {}
+def _open_rules(rules: dict) -> list[dict]:
+    """Enabled rules of the kind the setup wizard creates: every approved
+    device may reach everything."""
     groups = rules.get("resource_groups") or {}
-    for policy in (rules.get("policies") or {}).values():
-        group = groups.get(policy.get("dest")) or {}
-        if (
-            policy.get("source", {}).get("predicate") == "Always"
-            and policy.get("action") == "Accept"
-            and group.get("name") == "Allow All"
-        ):
-            if policy.get("status") == "Disabled":
-                return "the wizard's allow-everything rule was already off"
-            ctl.post("/policy/upsert_policy", {**policy, "status": "Disabled"})
-            try:
-                ctl.post("/policy/force_refresh")
-            except Exception:
-                pass
-            return "the wizard's allow-everything rule is switched off (still there to re-enable)"
-    return "no allow-everything rule was present"
+    return [
+        policy for policy in (rules.get("policies") or {}).values()
+        if policy.get("source", {}).get("predicate") == "Always"
+        and policy.get("action") == "Accept"
+        and policy.get("status") != "Disabled"
+        and (groups.get(policy.get("dest")) or {}).get("name") == "Allow All"
+    ]
+
+
+def close_open_rules(ctl: Controller) -> str:
+    """Switch off the wizard's allow-everything rule, then read the rules back.
+    If one is still on, this fails, and the controller is not reported ready."""
+    found = _open_rules(ctl.get("/policy") or {})
+    for policy in found:
+        ctl.post("/policy/upsert_policy", {**policy, "status": "Disabled"})
+    if found:
+        try:
+            ctl.post("/policy/force_refresh")
+        except Exception:
+            pass
+    if _open_rules(ctl.get("/policy") or {}):
+        raise ControllerError(
+            "The setup wizard's allow-everything rule could not be switched off, so the "
+            "controller was not marked ready."
+        )
+    if found:
+        return "the wizard's allow-everything rule is switched off (still there to re-enable)"
+    return "no allow-everything rule is in force"
 
 
 def run(ctl: Controller, dep: dict) -> dict:
-    """Run after the controller first answers. Telemetry goes first."""
-    done: dict = {}
+    """Run after the controller first answers. Closing open access goes first."""
+    done: dict = {"default_rule": close_open_rules(ctl)}
     if not dep.get("telemetry"):
         changed = turn_off_telemetry(ctl)
         done["telemetry"] = "switched off" if changed else "already off"
@@ -230,6 +241,4 @@ def run(ctl: Controller, dep: dict) -> dict:
     if dep.get("starter_access") and cidr:
         done["routing"] = add_site_range(ctl, dep["name"], dep["hostname"], cidr)
         done["starter_rule"] = add_starter_access(ctl, dep["name"], cidr)
-        if dep.get("naming") == "bowtie_direct":
-            done["default_rule"] = disable_open_rule(ctl)
     return done

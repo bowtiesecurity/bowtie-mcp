@@ -5,12 +5,11 @@ the wizard and nowhere else. The one-time setup key and the temporary
 certificate's fingerprints are read from the instance's serial console.
 
 Until the controller has its name, it can only be reached on its bare
-address. If it offers TLS there, the connection is pinned to the certificate
-it printed on its console. If it answers plain HTTP instead, as it can for a
-person using the wizard in a browser, the same is done here, and only what
-the wizard needs to reserve the name is sent: a cookie derived from the setup
-key, and the organization name. The admin password is sent only once the
-controller serves a publicly trusted certificate on its final name.
+address. Every request there goes over TLS pinned to the certificate the
+instance printed on its own console. If the controller does not offer that
+certificate, setup stops: the setup key is never sent over an unencrypted or
+unverified connection. The admin password is sent only once the controller
+serves a publicly trusted certificate on its final name.
 """
 
 from __future__ import annotations
@@ -28,6 +27,8 @@ import urllib.parse
 import certifi
 import httpx
 from websockets.sync.client import connect as ws_connect
+
+from . import redact
 
 KEY_RE = re.compile(
     r"This Controller is still being set up\. "
@@ -61,6 +62,7 @@ def _pinned_socket(ip: str, pins: list[str], timeout: float = 15, port: int = 44
     """TLS to the bare address, accepted only if the certificate is one the
     instance itself printed on its console. Checked before any byte is sent."""
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.check_hostname = False
     context.verify_mode = ssl.CERT_NONE
     raw = socket.create_connection((ip, port), timeout=timeout)
@@ -99,45 +101,40 @@ class _PinnedConnection(http.client.HTTPConnection):
         self.sock = _pinned_socket(self.host, self._pins, self.timeout, self.port)
 
 
+NO_CERTIFICATE = (
+    "The controller did not offer its temporary certificate on its address, so setup was stopped "
+    "before the setup key could travel unencrypted. Remove this deployment and deploy it with a "
+    "hostname in your own domain instead of a bowtie.direct name."
+)
+
+
 class Setup:
     """A controller that is still in its setup wizard."""
 
-    def __init__(self, ip: str, key: str, pins: list[str], port: int = 443, plain: bool = False,
-                 plain_port: int = 80):
+    def __init__(self, ip: str, key: str, pins: list[str], port: int = 443):
         self.ip, self.key, self.pins, self.port = ip, key, pins, port
-        self.plain, self.plain_port = plain, plain_port
         self.cookie = cookie_for(key)
+        redact.remember(key)
+        redact.remember(self.cookie.split("=", 1)[-1])
 
-    # -- on the bare address: pinned TLS if offered, else plain HTTP --------------------
-
-    def _connection(self) -> http.client.HTTPConnection:
-        if self.plain:
-            return http.client.HTTPConnection(self.ip, self.plain_port, timeout=15)
-        return _PinnedConnection(self.ip, self.pins, self.port)
+    # -- on the bare address: pinned TLS or nothing ---------------------------------------
 
     def _request(self, method: str, path: str, body=None) -> tuple[int, bytes]:
         try:
-            return self._send(method, path, body)
+            conn = _PinnedConnection(self.ip, self.pins, self.port)
+            try:
+                headers = {"Host": self.ip, "Cookie": self.cookie}
+                data = None
+                if body is not None:
+                    data = json.dumps(body)
+                    headers["Content-Type"] = "application/json"
+                conn.request(method, path, body=data, headers=headers)
+                resp = conn.getresponse()
+                return resp.status, resp.read()
+            finally:
+                conn.close()
         except ssl.SSLError:
-            if self.plain:
-                raise
-            # The controller is not speaking TLS on its bare address.
-            self.plain = True
-            return self._send(method, path, body)
-
-    def _send(self, method: str, path: str, body=None) -> tuple[int, bytes]:
-        conn = self._connection()
-        try:
-            headers = {"Host": self.ip, "Cookie": self.cookie}
-            data = None
-            if body is not None:
-                data = json.dumps(body)
-                headers["Content-Type"] = "application/json"
-            conn.request(method, path, body=data, headers=headers)
-            resp = conn.getresponse()
-            return resp.status, resp.read()
-        finally:
-            conn.close()
+            raise WizardError(NO_CERTIFICATE) from None
 
     def state(self) -> dict:
         """Read the wizard's state. Doubles as the check that the key is right:
@@ -152,13 +149,10 @@ class Setup:
     def exchange(self, messages: list[dict], done, seconds: float = 20) -> dict:
         """Send wizard messages on the pinned connection and read state pushes
         until `done(state)` holds. Returns the last state seen."""
-        if self.plain:
-            return _exchange(
-                lambda: ws_connect(f"ws://{self.ip}:{self.plain_port}/-net/setup/stream",
-                                   additional_headers={"Cookie": self.cookie}, open_timeout=15),
-                messages, done, seconds,
-            )
-        tls = _pinned_stream(self.ip, self.pins, self.port)
+        try:
+            tls = _pinned_stream(self.ip, self.pins, self.port)
+        except ssl.SSLError:
+            raise WizardError(NO_CERTIFICATE) from None
         return _exchange(
             lambda: ws_connect(f"ws://{self.ip}/-net/setup/stream", sock=tls,
                                additional_headers={"Cookie": self.cookie}, open_timeout=15),

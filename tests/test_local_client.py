@@ -1,8 +1,13 @@
+"""Installing the client on this computer: what is downloaded, how it is
+proven to be Bowtie's, and what runs with administrator rights."""
+
+import base64
 import hashlib
+import subprocess
 
 import httpx
 import pytest
-from fake_controller import ADMIN_ID, CONTROLLER_DEVICE_ID, LAPTOP_ID
+from fake_controller import CONTROLLER_DEVICE_ID, LAPTOP_ID, LAPTOP_KEY
 
 from bowtie_mcp import local_client, state
 
@@ -11,13 +16,13 @@ from bowtie_mcp import local_client, state
 def downloads(monkeypatch):
     """Stand in for the public download service."""
     body = b"pretend installer bytes"
-    served = {"body": body, "sha": hashlib.sha256(body).hexdigest(), "requests": []}
+    served = {"body": body, "sha": hashlib.sha256(body).hexdigest(), "requests": [], "name": "Bowtie.pkg"}
 
     def handle(request: httpx.Request) -> httpx.Response:
         served["requests"].append(request)
         path = request.url.path
         if path.endswith("/latest/"):
-            return httpx.Response(200, json={"id": 7, "name": "Bowtie.pkg", "version": "26.11.003", "checksum": served["sha"]})
+            return httpx.Response(200, json={"id": 7, "name": served["name"], "version": "26.11.003", "checksum": served["sha"]})
         if path.endswith("/download/"):
             return httpx.Response(200, content=served["body"])
         if path.endswith("/package/"):
@@ -37,22 +42,45 @@ def downloads(monkeypatch):
     return served
 
 
+@pytest.fixture
+def mac(monkeypatch, tmp_path, downloads):
+    """A Mac with no client yet, a signature check that passes, and an
+    administrator step that records what it was asked to run."""
+    monkeypatch.setattr(local_client, "config_dir", lambda: tmp_path / "configuration")
+    monkeypatch.setattr(local_client.platform, "system", lambda: "Darwin")
+    monkeypatch.setattr(local_client, "verify_publisher", lambda path, want: "signed with Bowtie's Apple Developer ID")
+    ran = []
+    monkeypatch.setattr(local_client, "_run_elevated", lambda command: ran.append(command) or (True, ""))
+    return ran
+
+
+# -- the download ------------------------------------------------------------------
+
+
 def test_download_is_checked_against_the_published_checksum(downloads, tmp_path):
     package = local_client.latest_package({"os": "macos", "type": "pkg"})
-    path = local_client.download(package, tmp_path / "dl")
+    path = local_client.download(package, tmp_path)
     assert path.read_bytes() == downloads["body"]
 
 
-def test_a_tampered_download_is_deleted_and_nothing_runs(downloads, tmp_path):
+def test_a_tampered_download_is_deleted_and_nothing_is_left_behind(downloads, tmp_path):
     package = local_client.latest_package({"os": "macos", "type": "pkg"})
     downloads["body"] = b"something else"
     with pytest.raises(local_client.ClientError, match="did not match its published checksum"):
-        local_client.download(package, tmp_path / "dl")
-    assert not list((tmp_path / "dl").glob("*"))
+        local_client.download(package, tmp_path)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_an_oversized_download_is_stopped_and_removed(downloads, tmp_path, monkeypatch):
+    package = local_client.latest_package({"os": "macos", "type": "pkg"})
+    monkeypatch.setattr(local_client, "MAX_PACKAGE_BYTES", 5)
+    with pytest.raises(local_client.ClientError, match="larger than any Bowtie installer"):
+        local_client.download(package, tmp_path)
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_download_requests_carry_nothing_about_the_customer(downloads, tmp_path):
-    local_client.download(local_client.latest_package({"os": "macos", "type": "pkg"}), tmp_path / "dl")
+    local_client.download(local_client.latest_package({"os": "macos", "type": "pkg"}), tmp_path)
     for request in downloads["requests"]:
         assert request.headers["user-agent"] == "bowtie-mcp"
         assert "cookie" not in request.headers and "authorization" not in request.headers
@@ -64,121 +92,191 @@ def test_headless_linux_picks_the_core_package(downloads):
     assert package["name"] == "bowtie-core_amd64.deb"
 
 
+@pytest.mark.parametrize("name", [
+    'Bowtie";id;".pkg', "Bowtie$(id).pkg", "Bowtie`id`.pkg", "../../etc/cron.d/x.pkg", "Bowtie .pkg", "Bowtie.pkg.sh", "",
+])
+def test_an_installer_name_that_could_carry_a_command_is_refused(downloads, name):
+    downloads["name"] = name
+    with pytest.raises(local_client.ClientError, match="not accepted"):
+        local_client.latest_package({"os": "macos", "type": "pkg"})
+    assert not [r for r in downloads["requests"] if r.url.path.endswith("/download/")]
+
+
+def test_a_checksum_that_is_not_a_checksum_is_refused(downloads):
+    downloads["sha"] = "abc'; rm -rf /"
+    with pytest.raises(local_client.ClientError, match="not accepted"):
+        local_client.latest_package({"os": "macos", "type": "pkg"})
+
+
+# -- the administrator step ---------------------------------------------------------
+
+
 def test_config_file_points_the_client_at_the_controller():
     assert local_client.config_text("bowtie.example.com") == 'entrypoint = [ "https://bowtie.example.com" ]\n'
 
 
-def test_a_computer_already_set_up_elsewhere_is_left_alone(downloads, monkeypatch, tmp_path):
+def test_the_administrator_step_is_one_fixed_program_with_values_passed_as_data(mac, downloads):
+    result = local_client.install("acme", "bowtie.example.com")
+    assert result["installed"] is True and result["publisher"].startswith("signed with Bowtie")
+    assert result["computer"] == local_client.this_computer() and "installer_output" not in result
+    (command,) = mac
+    assert command[:4] == ["/bin/sh", "-c", local_client._UNIX_HELPER, "bowtie-install"]
+    kind, path, sha, conf, host, team = command[4:]
+    assert (kind, sha, conf, host, team) == ("pkg", downloads["sha"], "acme.conf", "bowtie.example.com", local_client.MACOS_TEAM_ID)
+    assert path.endswith("/installs/acme/Bowtie.pkg")
+    # nothing about this install is written into the program text, and no script file is left on disk
+    assert "bowtie.example.com" not in local_client._UNIX_HELPER and "acme" not in local_client._UNIX_HELPER
+    assert not list((state.home() / "installs" / "acme").iterdir())
+
+
+def test_the_fixed_program_parses_and_rechecks_what_it_is_given():
+    script = local_client._UNIX_HELPER
+    assert subprocess.run(["/bin/sh", "-n", "-c", script]).returncode == 0
+    # as root it refuses a host, file name or checksum outside the expected form, before touching anything
+    for bad in (["pkg", "/nonexistent", "0" * 64, "acme.conf", "host';id;'", "T"],
+                ["pkg", "/nonexistent", "0" * 64, "../x.conf", "bowtie.example.com", "T"],
+                ["pkg", "/nonexistent", "nothex", "acme.conf", "bowtie.example.com", "T"],
+                ["exe", "/nonexistent", "0" * 64, "acme.conf", "bowtie.example.com", "T"]):
+        done = subprocess.run(["/bin/sh", "-c", script, "bowtie-install", *bad], capture_output=True, text=True)
+        assert done.returncode == 64, done.stderr
+    # and it stops if the file is not the one that was checked (a missing file here)
+    done = subprocess.run(["/bin/sh", "-c", script, "bowtie-install", "pkg", "/nonexistent", "0" * 64, "acme.conf",
+                           "bowtie.example.com", "T"], capture_output=True, text=True)
+    assert done.returncode not in (0, 64)
+
+
+def test_a_host_name_that_is_not_a_host_name_never_reaches_the_installer(mac, downloads):
+    with pytest.raises(Exception, match="not a valid DNS hostname"):
+        local_client.install("acme", "bowtie.example.com#';touch /tmp/x;'")
+    assert mac == [] and downloads["requests"] == []
+
+
+def test_an_installer_bowtie_did_not_sign_is_not_run(mac, monkeypatch, downloads):
+    monkeypatch.undo()  # the real signature check
+    monkeypatch.setenv("BOWTIE_MCP_HOME", str(state.home()))
+    ran = []
+    monkeypatch.setattr(local_client, "_run_elevated", lambda command: ran.append(command) or (True, ""))
+    monkeypatch.setattr(local_client, "config_dir", lambda: state.home() / "configuration")
+    monkeypatch.setattr(local_client, "target", lambda: {"os": "macos", "type": "pkg"})
+    monkeypatch.setattr(local_client, "local_public_keys", lambda: set())
+    real = httpx.Client
+    body = downloads["body"]
+
+    def handle(request):
+        if request.url.path.endswith("/latest/"):
+            return httpx.Response(200, json={"id": 7, "name": "Bowtie.pkg", "version": "1", "checksum": downloads["sha"]})
+        return httpx.Response(200, content=body)
+
+    monkeypatch.setattr(local_client.httpx, "Client", lambda *a, **k: real(*a, **{**k, "transport": httpx.MockTransport(handle)}))
+    with pytest.raises(local_client.ClientError, match="not signed by Bowtie"):
+        local_client.install("acme", "bowtie.example.com")
+    assert ran == [] and not list((state.home() / "installs" / "acme").iterdir())
+
+
+def test_a_computer_already_set_up_elsewhere_is_left_alone(mac, downloads, tmp_path):
     conf = tmp_path / "configuration"
     conf.mkdir()
     (conf / "work.conf").write_text('entrypoint = [ "https://other.example.org" ]\n')
-    monkeypatch.setattr(local_client, "config_dir", lambda: conf)
-    ran = []
-    monkeypatch.setattr(local_client, "_run_elevated", lambda command: ran.append(command) or (True, ""))
     result = local_client.install("acme", "bowtie.example.com")
     assert result["installed"] is False and "another controller" in result["reason"]
     assert "one organization at a time" in result["reason"]
-    assert ran == [] and downloads["requests"] == []
+    assert mac == [] and downloads["requests"] == []
     assert [p.name for p in conf.iterdir()] == ["work.conf"]
 
 
-def test_install_runs_one_elevated_script_that_writes_config_then_installs(downloads, monkeypatch, tmp_path):
-    conf = tmp_path / "configuration"
-    monkeypatch.setattr(local_client, "config_dir", lambda: conf)
-    monkeypatch.setattr(local_client.platform, "system", lambda: "Darwin")
-    ran = []
-    monkeypatch.setattr(local_client, "_run_elevated", lambda command: ran.append(command) or (True, "ok"))
-    result = local_client.install("acme", "bowtie.example.com")
-    assert result["installed"] is True and result["checksum"] == "matches the published SHA-256"
-    # the result names the computer that was changed, so a mix-up is visible
-    assert result["computer"] == local_client.this_computer() and "Darwin" in result["computer"]
-    (command,) = ran
-    script = open(command[1]).read()
-    assert 'entrypoint = [ "https://bowtie.example.com" ]' in script
-    assert f'{conf}/acme.conf' in script
-    assert script.index("entrypoint") < script.index("/usr/sbin/installer -pkg")
-
-
-@pytest.mark.parametrize(
-    "system, was_running, restart",
-    [
-        ("Darwin", "if launchctl print system/works.bowtie.bowtie-service >/dev/null 2>&1; then had=1",
-         'if [ "$had" = 1 ]; then launchctl kickstart -k system/works.bowtie.bowtie-service; fi'),
-        ("Windows", "$had = Get-Service -Name bowtie -ErrorAction SilentlyContinue",
-         "if ($had) { Restart-Service -Name bowtie -Force }"),
-        ("Linux", "if systemctl is-active --quiet bowtie-service.service; then had=1",
-         'if [ "$had" = 1 ]; then systemctl restart bowtie-service.service; fi'),
-    ],
-)
-def test_a_client_that_was_already_running_is_restarted_to_read_its_config(
-    downloads, monkeypatch, tmp_path, system, was_running, restart
-):
-    # Seen live on Windows: the same version installed again leaves the client
-    # running, and it only reads its configuration when it starts.
-    conf = tmp_path / "configuration"
-    monkeypatch.setattr(local_client, "config_dir", lambda: conf)
-    monkeypatch.setattr(local_client.platform, "system", lambda: system)
-    monkeypatch.setattr(local_client, "target", lambda: {"os": "macos", "type": "pkg"})
-    ran = []
-    monkeypatch.setattr(local_client, "_run_elevated", lambda command: ran.append(command) or (True, ""))
-    assert local_client.install("acme", "bowtie.example.com")["installed"] is True
-    script = open(ran[0][-1]).read()
-    # noted before anything changes, acted on after the install
-    assert script.index(was_running) < script.index("acme.conf") < script.index(restart)
-
-
-def test_a_debian_install_refreshes_the_package_lists_first(downloads, monkeypatch, tmp_path):
-    # Seen live on a fresh Ubuntu server: with no package lists the client's
-    # dependencies are "not installable" and the install stops.
-    monkeypatch.setattr(local_client, "config_dir", lambda: tmp_path / "configuration")
-    monkeypatch.setattr(local_client.platform, "system", lambda: "Linux")
-    monkeypatch.setattr(local_client, "target", lambda: {"os": "linux", "type": "deb"})
-    ran = []
-    monkeypatch.setattr(local_client, "_run_elevated", lambda command: ran.append(command) or (True, ""))
-    assert local_client.install("acme", "bowtie.example.com", headless=True)["installed"] is True
-    script = open(ran[0][-1]).read()
-    assert script.index("apt-get update") < script.index("apt-get install -y")
-    assert "bowtie-core_amd64.deb" in script
-
-
-def test_when_no_admin_prompt_is_possible_the_command_is_handed_back(downloads, monkeypatch, tmp_path):
-    monkeypatch.setattr(local_client, "config_dir", lambda: tmp_path / "configuration")
-    monkeypatch.setattr(local_client.platform, "system", lambda: "Darwin")
+def test_when_no_admin_prompt_is_possible_the_user_is_sent_to_their_own_terminal(mac, monkeypatch):
     monkeypatch.setattr(local_client, "_run_elevated", lambda command: (False, ""))
     result = local_client.install("acme", "bowtie.example.com")
     assert result["installed"] is False
-    assert result["run_this_with_admin_rights"].startswith("sudo sh ")
+    assert "bowtie-mcp install-client acme" in result["next"] and "run_this_with_admin_rights" not in result
 
 
-# -- approving this computer -----------------------------------------------------------------
+def test_the_windows_step_embeds_values_as_data_and_writes_no_script_file():
+    token = "ab" * 16
+    command = local_client._windows_command(
+        local_client.Path(r"C:\Users\A B\.bowtie-mcp\installs\acme\bowtie.msi"), "0" * 64, "acme.conf",
+        "bowtie.example.com", token,
+    )
+    assert command[:4] == ["powershell", "-NoProfile", "-NonInteractive", "-Command"]
+    encoded = command[4].split("'-EncodedCommand','")[1].split("'")[0]
+    script = base64.b64decode(encoded).decode("utf-16-le")
+    assert not [mark for mark in ("@SRC@", "@WANT@", "@HOST@", "@CONF@", "@TOKEN@") if mark in script]
+    for value in ("bowtie.example.com", "acme.conf", r"C:\Users\A B", token):
+        assert value not in script and base64.b64encode(value.encode()).decode() in script
+    # only base64 characters ever sit between the launcher's quotes
+    assert set(encoded) <= set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=")
 
 
-def test_enroll_approves_and_assigns_the_device_this_computer_reports(ctl, fake, live, monkeypatch):
-    monkeypatch.setattr(local_client, "local_device_id", lambda host: LAPTOP_ID)
-    result = local_client.enroll(ctl, fake.host, wait_seconds=0)
-    assert result["enrolled"] is True and result["how_found"].startswith("matched by this computer's device id")
-    assert fake.devices[LAPTOP_ID]["state"] == "accepted"
-    assert fake.devices[LAPTOP_ID]["assigned_to_user"] == ADMIN_ID
-    assert state.read_changes(live)[0]["reason"] == "enroll this computer"
+# -- Linux packages carry Bowtie's signature -------------------------------------------
 
 
-def test_enroll_falls_back_to_this_computers_name_among_pending_devices(ctl, fake, monkeypatch):
-    monkeypatch.setattr(local_client, "local_device_id", lambda host: None)
-    monkeypatch.setattr(local_client.socket, "gethostname", lambda: "Alice-Laptop.local")
-    assert local_client.enroll(ctl, fake.host, wait_seconds=0)["enrolled"] is True
+def _ar(members: dict) -> bytes:
+    out = b"!<arch>\n"
+    for name, data in members.items():
+        out += f"{name:<16}{'0':<12}{'0':<6}{'0':<6}{'100644':<8}{len(data):<10}`\n".encode() + data
+        if len(data) % 2:
+            out += b"\n"
+    return out
 
 
-def test_enroll_does_nothing_when_this_computer_is_not_there_yet(ctl, fake, monkeypatch):
-    monkeypatch.setattr(local_client, "local_device_id", lambda host: None)
-    monkeypatch.setattr(local_client.socket, "gethostname", lambda: "someone-else")
-    result = local_client.enroll(ctl, fake.host, wait_seconds=0)
-    assert result["enrolled"] is False
-    assert not [call for call in fake.calls if call[0] == "POST"]
+def test_the_signed_part_of_a_debian_package_is_what_debsigs_covers(tmp_path):
+    deb = tmp_path / "bowtie.deb"
+    deb.write_bytes(_ar({"debian-binary": b"2.0\n", "control.tar.xz": b"CTRL", "data.tar.xz": b"DATA!", "_gpgorigin": b"SIG"}))
+    assert local_client._deb_signed_parts(deb) == (b"2.0\nCTRLDATA!", b"SIG")
 
 
-def test_enroll_never_assigns_a_controller_to_a_user(ctl, fake, monkeypatch):
-    monkeypatch.setattr(local_client, "local_device_id", lambda host: CONTROLLER_DEVICE_ID)
-    result = local_client.enroll(ctl, fake.host, wait_seconds=0)
-    assert result["enrolled"] is False and "controller" in result["reason"]
-    assert fake.devices[CONTROLLER_DEVICE_ID]["assigned_to_user"] is None
-    assert not [call for call in fake.calls if call[0] == "POST"]
+def test_a_debian_package_with_no_signature_is_refused(tmp_path):
+    deb = tmp_path / "bowtie.deb"
+    deb.write_bytes(_ar({"debian-binary": b"2.0\n", "control.tar.xz": b"CTRL", "data.tar.xz": b"DATA"}))
+    with pytest.raises(local_client.ClientError, match="no Bowtie signature"):
+        local_client._deb_signed_parts(deb)
+    deb.write_bytes(b"not an archive at all")
+    with pytest.raises(local_client.ClientError, match="not in the expected format"):
+        local_client._deb_signed_parts(deb)
+
+
+def test_the_release_key_shipped_here_is_bowties(tmp_path):
+    keyring = local_client._release_keyring(tmp_path)
+    assert len(keyring.read_bytes()) > 500
+    gpg = local_client.shutil.which("gpg")
+    if gpg:
+        shown = subprocess.run([gpg, "--show-keys", "--with-colons", str(keyring)], capture_output=True, text=True).stdout
+        assert local_client.LINUX_KEY_FINGERPRINT in shown
+
+
+# -- which device is this computer ---------------------------------------------------
+
+
+def test_this_computer_is_found_by_its_tunnel_key(ctl, fake, live, monkeypatch):
+    monkeypatch.setattr(local_client, "local_public_keys", lambda: {LAPTOP_KEY})
+    found = local_client.find_this_device(ctl, live, wait_seconds=0)
+    assert found["device"]["id"] == LAPTOP_ID
+    assert not [call for call in fake.calls if call[0] == "POST" and "login" not in call[1]]  # looking changes nothing
+
+
+def test_a_device_with_this_computers_name_but_another_key_is_not_ours(ctl, fake, live, monkeypatch):
+    # Someone else registered a device under this computer's name.
+    monkeypatch.setattr(local_client.socket, "gethostname", lambda: "alice-laptop")
+    monkeypatch.setattr(local_client, "local_public_keys", lambda: {"b3RoZXIta2V5LW5vdC1vbi10aGUtY29udHJvbGxlcjAwMDA="})
+    found = local_client.find_this_device(ctl, live, wait_seconds=0)
+    assert "device" not in found and "has not shown up" in found["reason"]
+
+
+def test_without_a_readable_key_nothing_is_guessed(ctl, fake, live, monkeypatch):
+    monkeypatch.setattr(local_client.socket, "gethostname", lambda: "alice-laptop")
+    found = local_client.find_this_device(ctl, live, wait_seconds=0)
+    assert "device" not in found and "could not read this computer's tunnel key" in found["reason"]
+    assert "web console" in found["next"]
+
+
+def test_a_controller_is_never_taken_for_this_computer(ctl, fake, live, monkeypatch):
+    fake.devices[CONTROLLER_DEVICE_ID]["public_key"] = LAPTOP_KEY
+    fake.devices[LAPTOP_ID]["public_key"] = "x"
+    monkeypatch.setattr(local_client, "local_public_keys", lambda: {LAPTOP_KEY})
+    assert "device" not in local_client.find_this_device(ctl, live, wait_seconds=0)
+
+
+def test_the_key_the_installer_reports_is_remembered_for_enrollment(mac, live, monkeypatch):
+    monkeypatch.setattr(local_client, "_run_elevated", lambda command: (True, f"BOWTIE_PUBLIC_KEY={LAPTOP_KEY}\n"))
+    assert local_client.install(live, "bowtie.example.com")["installed"] is True
+    assert state.load(live)["local_public_keys"] == [LAPTOP_KEY]

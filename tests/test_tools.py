@@ -39,7 +39,7 @@ def test_the_agent_sees_one_tool_set_with_descriptions():
 
     tools = {tool.name: tool for tool in anyio.run(go)}
     quickstart = {
-        "check_prerequisites", "plan_deployment", "apply_deployment", "deployment_status", "deployment_console",
+        "check_prerequisites", "plan_deployment", "apply_deployment", "deployment_status",
         "list_deployments", "destroy_deployment", "install_client", "enroll_this_device",
     }
     access = {"list_rules", "list_people", "list_devices", "check_access", "propose_change",
@@ -52,6 +52,9 @@ def test_the_agent_sees_one_tool_set_with_descriptions():
     assert not [name for name, tool in tools.items() if "confirm" in tool.input_schema.get("properties", {})]
     assert all(tool.description and len(tool.description) > 20 for tool in tools.values())
     assert set(tools["plan_deployment"].input_schema["required"]) == {"name", "cloud", "admin_email"}
+    assert set(tools["apply_deployment"].input_schema["required"]) == {"name", "plan_id"}
+    # console text is for the user's terminal only
+    assert "deployment_console" not in tools
     assert tools["propose_change"].input_schema["required"] == ["changes"]
 
 

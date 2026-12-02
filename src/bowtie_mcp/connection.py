@@ -15,11 +15,11 @@ no password has to sit in an agent's configuration file.
 
 from __future__ import annotations
 
+import hashlib
 import os
-import re
 from dataclasses import dataclass, field
 
-from . import state
+from . import redact, state, validate
 
 
 class NoController(Exception):
@@ -44,6 +44,19 @@ class Connection:
             return self.email
         return f"API key {self.api_key[0]}" if self.api_key else "unknown"
 
+    @property
+    def identity(self) -> str:
+        """Which Controller, as whom. Staged changes are bound to this, so one
+        cannot be carried out against another Controller or as another user."""
+        return f"{self.base_url}|{self.signed_in_as}"
+
+    @property
+    def session_key(self) -> str:
+        """Changes whenever the target, the user or the credential changes,
+        without containing the credential."""
+        secret = self.password or (self.api_key[1] if self.api_key else "")
+        return hashlib.sha256(f"{self.identity}|{secret}".encode()).hexdigest()
+
 
 def _stored(name: str) -> Connection:
     dep = state.load(name)
@@ -58,22 +71,33 @@ def _stored(name: str) -> Connection:
             f"No sign-in is stored for '{name}'. In a terminal, run: bowtie-mcp connect {name} "
             f"--url https://{dep['hostname']} --email <admin email>"
         )
-    return Connection(name, f"https://{dep['hostname']}", dep.get("admin_email"), password)
+    try:
+        base = validate.origin(f"https://{validate.hostname(dep.get('hostname'))}")
+    except validate.Invalid as exc:
+        raise NoController(f"The record for '{name}' has an address that is not accepted. {exc}") from None
+    redact.remember(password)
+    return Connection(name, base, dep.get("admin_email"), password)
 
 
 def _from_env() -> Connection | None:
-    base = os.environ.get("BOWTIE_HOST", "").strip().rstrip("/")
-    if not base:
+    raw = os.environ.get("BOWTIE_HOST", "").strip()
+    if not raw:
         return None
-    if "://" not in base:
-        base = f"https://{base}"
-    slug = re.sub(r"[^a-z0-9]+", "-", base.split("://", 1)[1].lower()).strip("-")
-    label = f"env-{slug}"[:32].rstrip("-")
+    try:
+        base = validate.origin(raw)
+    except validate.Invalid as exc:
+        raise NoController(f"BOWTIE_HOST is not accepted. {exc}") from None
+    # Derived from the whole address, and in a form no stored deployment can
+    # take (names starting with "env-" are refused when one is created).
+    label = "env-" + hashlib.sha256(base.encode()).hexdigest()[:16]
     key_id = os.environ.get("BOWTIE_API_KEY_ID")
     key_secret = os.environ.get("BOWTIE_API_KEY_SECRET")
     if key_id and key_secret:
+        redact.remember(key_secret)
         return Connection(label, base, api_key=(key_id, key_secret))
-    return Connection(label, base, os.environ.get("BOWTIE_USERNAME"), os.environ.get("BOWTIE_PASSWORD"))
+    password = os.environ.get("BOWTIE_PASSWORD")
+    redact.remember(password)
+    return Connection(label, base, os.environ.get("BOWTIE_USERNAME"), password)
 
 
 def resolve(name: str = "") -> Connection:
