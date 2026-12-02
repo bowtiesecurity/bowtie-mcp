@@ -50,13 +50,6 @@ class Connection:
         cannot be carried out against another Controller or as another user."""
         return f"{self.base_url}|{self.signed_in_as}"
 
-    @property
-    def session_key(self) -> str:
-        """Changes whenever the target, the user or the credential changes,
-        without containing the credential."""
-        secret = self.password or (self.api_key[1] if self.api_key else "")
-        return hashlib.sha256(f"{self.identity}|{secret}".encode()).hexdigest()
-
 
 def _stored(name: str) -> Connection:
     dep = state.load(name)

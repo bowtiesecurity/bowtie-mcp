@@ -15,6 +15,7 @@ from cryptography.x509.oid import NameOID
 from websockets.sync.server import serve
 
 from bowtie_mcp import bootstrap, deploy, state, wizard
+from bowtie_mcp.controller import ControllerError
 
 KEY = "maple-thirst-orbit-candle-upward"
 CONSOLE = (
@@ -75,6 +76,11 @@ def certificate(tmp_path_factory):
         serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(folder / "cert.pem", folder / "key.pem")
+    # No session tickets from the stand-in. On loopback they arrive while the
+    # websocket library is writing its first request from its other thread,
+    # and the request is then lost: 87 of 27,400 opening handshakes with
+    # tickets on Python 3.11 to 3.13, none of 15,000 without.
+    context.num_tickets = 0
     digest = hashlib.sha256(cert.public_bytes(serialization.Encoding.DER)).digest()
     return context, ":".join(f"{b:02X}" for b in digest)
 
@@ -399,7 +405,7 @@ def test_a_controller_whose_open_rule_stays_on_is_not_reported_ready(ctl, fake, 
     fake.fail_on = "/policy/upsert_policy"
     dep = {"name": "acme", "hostname": fake.host, "network": {"cidr": "172.31.0.0/16"},
            "telemetry": True, "starter_access": True, "naming": "bowtie_direct"}
-    with pytest.raises(Exception):
+    with pytest.raises(ControllerError):
         bootstrap.run(ctl, dep)
     assert fake.policies["p-open"]["status"] == "Enabled"
 

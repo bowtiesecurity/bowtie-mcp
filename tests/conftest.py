@@ -19,7 +19,6 @@ os.environ.setdefault("BOWTIE_API_KEY_SECRET", "bts1_test-secret")
 from fake_controller import FakeController  # noqa: E402
 
 from bowtie_mcp import state  # noqa: E402
-from bowtie_mcp.connection import Connection  # noqa: E402
 from bowtie_mcp.controller import Controller  # noqa: E402
 
 from bowtie_mcp import connection as _connection  # noqa: E402

@@ -48,16 +48,16 @@ def _get_client(conn: Connection | None = None) -> BowtieClient:
     is chosen). A session is kept per Controller, user and credential: if any
     of them changes, the old session is dropped and a new one signs in."""
     conn = conn or resolve()
-    client = _clients.get(conn.session_key)
+    client = _clients.get(conn.label)
+    if client is not None and client.connection != conn:
+        _clients.pop(conn.label, None)
+        try:
+            asyncio.get_running_loop().create_task(client.close())
+        except RuntimeError:
+            pass
+        client = None
     if client is None:
-        for key, old in list(_clients.items()):
-            if old.connection.label == conn.label:
-                _clients.pop(key, None)
-                try:
-                    asyncio.get_running_loop().create_task(old.close())
-                except RuntimeError:
-                    pass
-        client = _clients[conn.session_key] = BowtieClient(conn)
+        client = _clients[conn.label] = BowtieClient(conn)
     return client
 
 
