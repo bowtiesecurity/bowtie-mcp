@@ -45,7 +45,8 @@ The deploy, client and rule-change modules were tested under another package nam
 - An agent and this server on the same computer for the client install. In the agent runs the agent sat on one computer and the server ran on the computer being connected.
 - The macOS admin-password prompt (the test Mac had passwordless sudo), RPM-family Linux, and a hostname in a Cloud DNS zone.
 - An agent-driven deployment on Google Cloud or with a bowtie.direct name; those paths were driven by a script calling the tools.
+- A deployment with telemetry left on, which is the default. Every live run above had it switched off.
 
 ## Automated
 
-144 tests, passing on Python 3.11, 3.12 and 3.13. They use `pytest-httpx` and a stand-in controller whose answers were corrected to match a live one.
+145 tests, passing on Python 3.11, 3.12 and 3.13. They use `pytest-httpx` and a stand-in controller whose answers were corrected to match a live one.

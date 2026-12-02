@@ -29,7 +29,7 @@ def plan_deployment(
     instance_type: str = "",
     subnet: str = "",
     cloud_account: str = "",
-    telemetry: bool = False,
+    telemetry: bool = True,
     starter_access: bool = True,
     bowtie_direct: bool = False,
     org_name: str = "",
@@ -49,7 +49,9 @@ def plan_deployment(
     `cloud` is "aws" or "gcp"; `cloud_account` is optionally an AWS profile
     name or a Google Cloud project id; `subnet` optionally names a subnet
     other than the default network's.
-    `telemetry` leaves usage reports to Bowtie on (default off).
+    `telemetry` is on by default: the controller sends Bowtie usage reports,
+    as every Bowtie controller does. The plan lists what they contain. Pass
+    false if the user wants them off; they are then switched off right after boot.
     `starter_access` adds one rule letting the admin reach the controller's
     own network.
     """

@@ -11,7 +11,7 @@ An [MCP](https://modelcontextprotocol.io) server for [Bowtie](https://bowtie.wor
 - **Connect** the computer you are on: install the client and approve the device.
 - **Manage** a running controller: access rules, devices, users, DNS, threat intelligence, traffic logs.
 
-It runs on your computer, with your cloud credentials, against your controller. Bowtie hosts no part of it and it sends Bowtie nothing.
+It runs on your computer, with your cloud credentials, against your controller. Bowtie hosts no part of it, and the server itself sends Bowtie nothing. What a controller reports to Bowtie is listed under [What Bowtie receives](#what-bowtie-receives).
 
 <!-- mcp-name: io.github.bowtiesecurity/bowtie-mcp -->
 
@@ -159,7 +159,7 @@ For automation and CI, `BOWTIE_MCP_SKIP_CONFIRMATION=true` makes the single-obje
 ## What Bowtie receives
 
 - From this server: nothing. The controller image is looked up in your own cloud account. The client installer is an anonymous download, checked against its published SHA-256.
-- From a controller it deploys: the controller's normal licence check from first boot (organization name, domain, controller address). Telemetry is switched off as the first step after boot unless you ask to keep it; one report may go out first.
+- From a controller it deploys: what every Bowtie controller sends by default. The licence check from first boot (organization name, domain, controller address), and usage telemetry: organization and controller details, version and uptime, counts of devices by operating system, users, groups, rules and sites, and network and database health figures. No traffic content. Ask for telemetry off and it is switched off right after boot; one report may go out first.
 - With the bowtie.direct option: also the items listed above.
 
 Your AI provider sees what the tools return.

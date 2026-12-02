@@ -82,7 +82,7 @@ def plan(
     instance_type: str | None = None,
     subnet: str | None = None,
     cloud_account: str | None = None,
-    telemetry: bool = False,
+    telemetry: bool = True,
     starter_access: bool = True,
     bowtie_direct: bool = False,
     org_name: str | None = None,
@@ -222,7 +222,12 @@ def _disclosure(dep: dict) -> list[str]:
             "a trusted certificate. On an untrusted network, prefer your own domain."
         )
     if dep["telemetry"]:
-        lines.append("Usage telemetry (counts and version, no traffic content) stays on, as you asked.")
+        lines.append(
+            "The controller sends Bowtie usage telemetry, as every Bowtie controller does by default: "
+            "organization and controller details, version and uptime, counts of devices by operating "
+            "system, users, groups, rules and sites, and network and database health figures. No "
+            "traffic content. Ask for telemetry off and it is switched off right after boot."
+        )
     else:
         lines.append(
             "Usage telemetry is on by default in the image and is switched off as the first step "

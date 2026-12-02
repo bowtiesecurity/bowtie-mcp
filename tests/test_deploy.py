@@ -117,7 +117,9 @@ def test_plan_creates_nothing_and_says_what_bowtie_receives(cloud):
     assert state.load("acme")["phase"] == "planned"
     assert state.get_secret("acme", "admin_password") is None
     assert any("Route 53 zone example.com" in line for line in plan["will_create"])
-    assert any("switched off" in line for line in plan["after_boot"])
+    # telemetry stays on unless asked otherwise, and the plan says what it contains
+    assert not any("telemetry" in line.lower() for line in plan["after_boot"])
+    assert any("usage telemetry" in line and "No traffic content" in line for line in plan["what_bowtie_receives"])
     assert any("licence check" in line for line in plan["what_bowtie_receives"])
     assert any("send nothing to Bowtie" in line for line in plan["what_bowtie_receives"])
 
@@ -154,8 +156,14 @@ def test_apply_with_dns_in_the_account_creates_the_record_then_launches(cloud, f
     assert verify_secret(hashed.encode(), password.encode(), Type.I)
 
 
-def test_first_boot_turns_telemetry_off_before_anything_else(cloud, fake):
-    _plan()
+def test_a_plan_with_telemetry_off_says_so(cloud):
+    plan = _plan(telemetry=False)
+    assert any("telemetry to Bowtie is switched off" in line for line in plan["after_boot"])
+    assert any("one report may be sent" in line for line in plan["what_bowtie_receives"])
+
+
+def test_when_asked_first_boot_turns_telemetry_off_before_anything_else(cloud, fake):
+    _plan(telemetry=False)
     deploy.apply("acme")
     deploy.status("acme")
     writes = [(m, p) for m, p, _ in fake.calls if m == "POST"]
@@ -166,12 +174,13 @@ def test_first_boot_turns_telemetry_off_before_anything_else(cloud, fake):
     assert rule["action"] == "Accept" and "User" in rule["source"]["predicate"]
 
 
-def test_telemetry_is_left_alone_when_the_user_asks(cloud, fake):
-    _plan(telemetry=True, starter_access=False)
+def test_telemetry_is_left_on_by_default(cloud, fake):
+    _plan(starter_access=False)
     deploy.apply("acme")
     status = deploy.status("acme")
     assert all(fake.telemetry.values())
-    assert status["configured"]["telemetry"] == "left on, as requested"
+    assert status["configured"]["telemetry"] == "left on"
+    assert not [c for c in fake.calls if c[1] == "/organization/config/telemetry"]
     assert "starter_rule" not in status["configured"] and "routing" not in status["configured"]
     assert not fake.policies and not fake.ranges
 

@@ -219,7 +219,7 @@ def run(ctl: Controller, dep: dict) -> dict:
         changed = turn_off_telemetry(ctl)
         done["telemetry"] = "switched off" if changed else "already off"
     else:
-        done["telemetry"] = "left on, as requested"
+        done["telemetry"] = "left on"
     cidr = (dep.get("network") or {}).get("cidr")
     if dep.get("naming") != "bowtie_direct" and cidr:
         # The setup wizard creates these itself; an unattended boot does not.
