@@ -17,6 +17,8 @@ Checked against real things:
 |---|---|
 | Signature check, macOS | Bowtie's published `Bowtie.pkg` 26.11.003 is accepted as signed with Bowtie's Apple Developer ID. |
 | Signature check, Debian and Ubuntu | Bowtie's published `bowtie-service` and `bowtie-core` packages 26.11.003 are accepted as signed by Bowtie's release key. |
+| Signature check, RPM | Bowtie's published `bowtie-service` RPM 26.11.003 is accepted with rpm 4.18 and rpm 6.1. A copy with one byte changed and a copy with its signature removed are refused by both. |
+| Signature check, Windows | On a Windows 11 laptop, the query the code runs and the administrator step's own checks accept Bowtie's published `bowtie.msi` 26.11.003, and refuse a file signed by Microsoft and a different expected issuer. The laptop has no Python, so the PowerShell was run by hand, not through the package. |
 | The administrator step, as a program | It parses, and refuses a host name, file name, checksum or package type outside the expected form before touching anything. |
 | The release steps | The publish job's build and test steps were run locally from hash-pinned dependencies; the built wheel passed every test. |
 
@@ -25,7 +27,6 @@ Not yet run against anything real in 0.2.1:
 - The new administrator step installing a client on macOS, Windows or Linux.
 - Recognising this computer by its tunnel key. It depends on the client's own `bowtie-cli wg` reporting the key, which has not been observed on a live client.
 - A deployment and removal with the new per-deployment ids and create-only DNS record.
-- The Windows signature check, and the RPM signature check.
 - The token-protected HTTP modes with a real MCP client.
 - A bowtie.direct deployment. Where a Controller does not offer its temporary certificate on its bare address, setup now stops; in 0.2.0 that case continued unencrypted.
 
@@ -77,4 +78,4 @@ The deploy, client and rule-change modules were tested under another package nam
 
 ## Automated
 
-209 tests, passing on Python 3.11, 3.12 and 3.13. They use `pytest-httpx` and a stand-in controller whose answers were corrected to match a live one. `tests/test_hardening.py` has one test for each property the 0.2.0 security review found broken.
+227 tests, passing on Python 3.11, 3.12 and 3.13. They use `pytest-httpx` and a stand-in controller whose answers were corrected to match a live one. `tests/test_hardening.py` has one test for each property the 0.2.0 security review found broken.

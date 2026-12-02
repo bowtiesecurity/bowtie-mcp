@@ -38,8 +38,10 @@ DOWNLOAD_SECONDS = 15 * 60
 
 # Who signs Bowtie's installers. A package signed by anyone else is refused.
 MACOS_TEAM_ID = "V8DM4V2QD9"
-WINDOWS_SIGNER = "CN=Bowtie Works, Inc"
-WINDOWS_ISSUER = "GlobalSign"
+# The common name on Bowtie's Windows code-signing certificate, compared whole,
+# and the start of the common name of the authority that issued it.
+WINDOWS_SIGNER = "Bowtie Works, Inc."
+WINDOWS_ISSUER = "GlobalSign "
 LINUX_KEY_FINGERPRINT = "0E2427FFFF26F303A7B9C9C83748D6633E2FAB3A"
 
 _KEY_RE = re.compile(r"public key:\s*([A-Za-z0-9+/]{43}=)")
@@ -227,6 +229,25 @@ def _verify_deb(path: Path) -> None:
         raise ClientError("The Linux package is not signed by Bowtie's release key, so it was not installed.")
 
 
+# One line of `rpm -K -v` per signature. Older rpm prints a short key id,
+# newer rpm the whole fingerprint when the key is known.
+_RPM_SIGNATURE = re.compile(r"signature, key (?:id|fingerprint:) ([0-9a-f]{8,40}): ([a-z]+)")
+
+
+def _rpm_signed_by_bowtie(returncode: int, report: str) -> bool:
+    """True only if rpm found nothing wrong, the package carries a signature,
+    and every signature on it is good and made with Bowtie's release key. An
+    unsigned package passes older rpm with digests alone, so a signature line
+    is required."""
+    signatures = _RPM_SIGNATURE.findall(report.lower())
+    fingerprint = LINUX_KEY_FINGERPRINT.lower()
+    return (
+        returncode == 0
+        and bool(signatures)
+        and all(result == "ok" and fingerprint.endswith(key) for key, result in signatures)
+    )
+
+
 def _verify_rpm(path: Path) -> None:
     rpm = shutil.which("rpm")
     if not rpm:
@@ -237,10 +258,22 @@ def _verify_rpm(path: Path) -> None:
         database = ["--dbpath", str(Path(tmp) / "db")]
         subprocess.run([rpm, *database, "--import", str(key)], capture_output=True, timeout=60, check=False)
         done = subprocess.run([rpm, *database, "-K", "-v", str(path)], capture_output=True, text=True, timeout=120)
-    report = (done.stdout + done.stderr).lower()
-    key_id = LINUX_KEY_FINGERPRINT[-8:].lower()
-    if done.returncode != 0 or f"key id {key_id}: ok" not in report or "not ok" in report:
+    if not _rpm_signed_by_bowtie(done.returncode, done.stdout + done.stderr):
         raise ClientError("The Linux package is not signed by Bowtie's release key, so it was not installed.")
+
+
+# Prints the signature's status, then the common name of the signer and of the
+# authority that issued its certificate. The names are compared, not searched
+# for inside the full subject, so a longer name that contains Bowtie's does
+# not pass.
+_WINDOWS_SIGNATURE_QUERY = (
+    "$s = Get-AuthenticodeSignature -LiteralPath $env:BOWTIE_MCP_FILE; "
+    "Write-Output ([string]$s.Status); "
+    "if ($null -eq $s.SignerCertificate) { exit 1 }; "
+    "$n = [System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName; "
+    "Write-Output $s.SignerCertificate.GetNameInfo($n, $false); "
+    "Write-Output $s.SignerCertificate.GetNameInfo($n, $true)"
+)
 
 
 def verify_publisher(path: Path, want: dict) -> str:
@@ -270,19 +303,14 @@ def _verify_publisher(path: Path, want: dict) -> str:
             raise ClientError("The macOS package is not signed by Bowtie, so it was not installed.")
         return "signed with Bowtie's Apple Developer ID"
     if kind == "msi":
-        script = (
-            "$s = Get-AuthenticodeSignature -LiteralPath $env:BOWTIE_MCP_FILE; "
-            "Write-Output ([string]$s.Status); Write-Output $s.SignerCertificate.Subject; "
-            "Write-Output $s.SignerCertificate.Issuer"
-        )
         done = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", _WINDOWS_SIGNATURE_QUERY],
             capture_output=True, text=True, timeout=120, env={**os.environ, "BOWTIE_MCP_FILE": str(path)},
         )
         lines = [line.strip() for line in done.stdout.splitlines() if line.strip()]
         if (
-            done.returncode != 0 or len(lines) < 3 or lines[0] != "Valid"
-            or WINDOWS_SIGNER.lower() not in lines[1].lower() or WINDOWS_ISSUER.lower() not in lines[2].lower()
+            done.returncode != 0 or len(lines) != 3 or lines[0] != "Valid"
+            or lines[1].lower() != WINDOWS_SIGNER.lower() or not lines[2].lower().startswith(WINDOWS_ISSUER.lower())
         ):
             raise ClientError("The Windows installer is not signed by Bowtie, so it was not installed.")
         return "signed with Bowtie's code-signing certificate"
@@ -394,7 +422,10 @@ try {
   Copy-Item -LiteralPath $src -Destination $msi
   if ((Get-FileHash -LiteralPath $msi -Algorithm SHA256).Hash.ToLower() -cne $want) { exit 65 }
   $sig = Get-AuthenticodeSignature -LiteralPath $msi
-  if ([string]$sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'CN=Bowtie Works, Inc' -or $sig.SignerCertificate.Issuer -notmatch 'GlobalSign') { exit 66 }
+  if ([string]$sig.Status -ne 'Valid' -or $null -eq $sig.SignerCertificate) { exit 66 }
+  $nameType = [System.Security.Cryptography.X509Certificates.X509NameType]::SimpleName
+  if ($sig.SignerCertificate.GetNameInfo($nameType, $false) -ne (Plain('@SIGNER@'))) { exit 66 }
+  if (-not $sig.SignerCertificate.GetNameInfo($nameType, $true).StartsWith((Plain('@ISSUER@')), [System.StringComparison]::OrdinalIgnoreCase)) { exit 66 }
   $had = Get-Service -Name bowtie -ErrorAction SilentlyContinue
   $confDir = Join-Path $env:ProgramData 'Bowtie\configuration'
   New-Item -ItemType Directory -Force -Path $confDir | Out-Null
@@ -432,7 +463,9 @@ def _windows_command(path: Path, sha: str, conf_name: str, hostname: str, token:
     """The fixed helper with its values embedded as base64, which cannot
     break out of a quoted string, passed to PowerShell without a script file."""
     script = _WINDOWS_HELPER
-    for mark, value in (("@SRC@", str(path)), ("@WANT@", sha), ("@HOST@", hostname), ("@CONF@", conf_name), ("@TOKEN@", token)):
+    values = (("@SRC@", str(path)), ("@WANT@", sha), ("@HOST@", hostname), ("@CONF@", conf_name), ("@TOKEN@", token),
+              ("@SIGNER@", WINDOWS_SIGNER), ("@ISSUER@", WINDOWS_ISSUER))
+    for mark, value in values:
         script = script.replace(mark, _b64(value))
     encoded = base64.b64encode(script.encode("utf-16-le")).decode()
     launcher = (

@@ -212,11 +212,53 @@ def test_the_windows_step_embeds_values_as_data_and_writes_no_script_file():
     assert command[:4] == ["powershell", "-NoProfile", "-NonInteractive", "-Command"]
     encoded = command[4].split("'-EncodedCommand','")[1].split("'")[0]
     script = base64.b64decode(encoded).decode("utf-16-le")
-    assert not [mark for mark in ("@SRC@", "@WANT@", "@HOST@", "@CONF@", "@TOKEN@") if mark in script]
+    assert "@" not in script.replace("@(", "")  # every placeholder was filled
     for value in ("bowtie.example.com", "acme.conf", r"C:\Users\A B", token):
         assert value not in script and base64.b64encode(value.encode()).decode() in script
     # only base64 characters ever sit between the launcher's quotes
     assert set(encoded) <= set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=")
+
+
+# -- the Windows installer carries Bowtie's signature ------------------------------------
+
+# What PowerShell reports for Bowtie's published installer (26.11.003, read on a Windows laptop).
+REAL_SIGNER = "BOWTIE WORKS, INC."
+REAL_ISSUER = "GlobalSign GCC R45 EV CodeSigning CA 2020"
+
+
+def _windows_reports(monkeypatch, *lines, code=0):
+    asked = []
+
+    def run(command, **kwargs):
+        asked.append((command, kwargs))
+        return subprocess.CompletedProcess(command, code, stdout="\r\n".join(lines) + "\r\n", stderr="")
+
+    monkeypatch.setattr(local_client.subprocess, "run", run)
+    return asked
+
+
+def test_bowties_windows_installer_is_accepted(monkeypatch, tmp_path):
+    asked = _windows_reports(monkeypatch, "Valid", REAL_SIGNER, REAL_ISSUER)
+    package = tmp_path / "bowtie.msi"
+    assert local_client.verify_publisher(package, {"os": "windows", "type": "msi"}).startswith("signed with Bowtie")
+    command, kwargs = asked[0]
+    # the file's path travels in the environment, never inside the command text
+    assert str(package) not in " ".join(command) and kwargs["env"]["BOWTIE_MCP_FILE"] == str(package)
+
+
+@pytest.mark.parametrize("lines", [
+    ("NotSigned",),
+    ("HashMismatch", REAL_SIGNER, REAL_ISSUER),
+    ("Valid", "Not Bowtie Works, Inc.", REAL_ISSUER),
+    ("Valid", "Bowtie Works, Inc. Holdings", REAL_ISSUER),
+    ("Valid", REAL_SIGNER, "Some Other CA"),
+    ("Valid", REAL_SIGNER, "NotGlobalSign CA"),
+    ("Valid", REAL_SIGNER),
+])
+def test_a_windows_installer_signed_by_anyone_else_is_refused(monkeypatch, tmp_path, lines):
+    _windows_reports(monkeypatch, *lines)
+    with pytest.raises(local_client.ClientError, match="not signed by Bowtie"):
+        local_client.verify_publisher(tmp_path / "bowtie.msi", {"os": "windows", "type": "msi"})
 
 
 # -- Linux packages carry Bowtie's signature -------------------------------------------
@@ -254,6 +296,64 @@ def test_the_release_key_shipped_here_is_bowties(tmp_path):
     if gpg:
         shown = subprocess.run([gpg, "--show-keys", "--with-colons", str(keyring)], capture_output=True, text=True).stdout
         assert local_client.LINUX_KEY_FINGERPRINT in shown
+
+
+# What `rpm -K -v` printed for Bowtie's published package (26.11.003) with an
+# older and a newer rpm, copied from real runs: as published, with the key
+# unknown, with one payload byte changed, and with the signature removed.
+RPM_REPORTS = {
+    "4.18 as published": (0, """
+    Header V4 RSA/SHA256 Signature, key ID 3e2fab3a: OK
+    Header SHA256 digest: OK
+    Header SHA1 digest: OK
+    Payload SHA256 digest: OK"""),
+    "4.18 key unknown": (1, """
+    Header V4 RSA/SHA256 Signature, key ID 3e2fab3a: NOKEY
+    Header SHA256 digest: OK
+    Header SHA1 digest: OK
+    Payload SHA256 digest: OK"""),
+    "4.18 tampered": (1, """
+    Header V4 RSA/SHA256 Signature, key ID 3e2fab3a: OK
+    Header SHA256 digest: OK
+    Header SHA1 digest: OK
+    Payload SHA256 digest: BAD (Expected ba2a8e0a != 52aebba4)
+    RSA signature: NOTFOUND"""),
+    "4.18 signature removed": (0, """
+    Header SHA256 digest: OK
+    Header SHA1 digest: OK
+    Payload SHA256 digest: OK"""),
+    "6.1 as published": (0, """
+    Header OpenPGP V4 RSA/SHA256 signature, key fingerprint: 0e2427ffff26f303a7b9c9c83748d6633e2fab3a: OK
+    Header SHA256 digest: OK
+    Payload SHA256 digest: OK"""),
+    "6.1 key unknown": (1, """
+    Header OpenPGP DSA signature: NOTFOUND
+    Header OpenPGP V4 RSA/SHA256 signature, key ID 3748d6633e2fab3a: NOKEY
+    Header SHA256 digest: OK
+    Payload SHA256 digest: OK"""),
+    "6.1 tampered": (1, """
+    Header OpenPGP V4 RSA/SHA256 signature, key fingerprint: 0e2427ffff26f303a7b9c9c83748d6633e2fab3a: OK
+    Header SHA256 digest: OK
+    Payload SHA256 digest: BAD (Expected ba2a8e0a != 52aebba4)"""),
+    "6.1 signature removed": (1, """
+    Header OpenPGP DSA signature: NOTFOUND
+    Header OpenPGP RSA signature: NOTFOUND
+    Header SHA256 digest: OK
+    Payload SHA256 digest: OK"""),
+}
+
+
+@pytest.mark.parametrize("case", sorted(RPM_REPORTS))
+def test_only_an_rpm_signed_by_bowtie_and_intact_is_accepted(case):
+    code, report = RPM_REPORTS[case]
+    assert local_client._rpm_signed_by_bowtie(code, report) is case.endswith("as published")
+
+
+def test_an_rpm_signed_with_another_key_is_refused():
+    report = "    Header V4 RSA/SHA256 Signature, key ID deadbeef: OK\n    Header SHA256 digest: OK"
+    assert local_client._rpm_signed_by_bowtie(0, report) is False
+    both = RPM_REPORTS["4.18 as published"][1] + "\n" + report
+    assert local_client._rpm_signed_by_bowtie(0, both) is False
 
 
 # -- which device is this computer ---------------------------------------------------
