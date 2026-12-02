@@ -151,9 +151,8 @@ def test_a_host_name_that_is_not_a_host_name_never_reaches_the_installer(mac, do
     assert mac == [] and downloads["requests"] == []
 
 
-def test_an_installer_bowtie_did_not_sign_is_not_run(mac, monkeypatch, downloads):
-    monkeypatch.undo()  # the real signature check
-    monkeypatch.setenv("BOWTIE_MCP_HOME", str(state.home()))
+def test_an_installer_bowtie_did_not_sign_is_not_run(monkeypatch, downloads):
+    # The signature check is not replaced here: the real one runs on bytes Bowtie never signed.
     ran = []
     monkeypatch.setattr(local_client, "_run_elevated", lambda command: ran.append(command) or (True, ""))
     monkeypatch.setattr(local_client, "config_dir", lambda: state.home() / "configuration")
