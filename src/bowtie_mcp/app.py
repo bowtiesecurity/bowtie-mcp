@@ -32,6 +32,8 @@ Ground rules:
   the apply tool: apply_deployment for a plan, apply_change for a change_id.
 - For access rules, destinations, resources, user groups and device approval,
   use propose_change. It takes names instead of ids and checks the whole change.
+- To add a Controller to a deployment that already runs (another region, or a
+  second one in a site), use plan_controller, then apply_deployment.
 - Never guess a hostname, region or admin email. Ask.
 - Passwords and keys are never returned by these tools. Do not ask the user to
   paste one into the chat.

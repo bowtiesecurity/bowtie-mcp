@@ -54,6 +54,8 @@ class FakeController:
         self.pools: dict = {}
         self.dns: dict = {}
         self.refreshes = 0
+        # As a Controller set up without the wizard has it (26.11.003).
+        self.config = {"allow_controller_approval_with_psk_only": True, "logout_users_after": 0, "smtp_configuration": {"host": "smtp.example.com"}}
         self.transport = httpx.MockTransport(self._handle)
 
     # -- plumbing ------------------------------------------------------------------
@@ -179,6 +181,11 @@ class FakeController:
             return self._json(body)
         if (method, path) == ("POST", f"/site/{SITE_ID}/range"):
             self.ranges.append(body)
+            return httpx.Response(200)
+        if (method, path) == ("GET", "/organization/config"):
+            return self._json(self.config)
+        if (method, path) == ("POST", "/organization/config"):
+            self.config = body  # a whole replacement, as on a real Controller
             return httpx.Response(200)
         if (method, path) == ("GET", "/organization/config/telemetry"):
             return self._json(self.telemetry)

@@ -15,6 +15,8 @@ import time
 import boto3
 from botocore.exceptions import ClientError
 
+from .validate import display
+
 BOWTIE_ACCOUNT = "055761336000"
 TAG_KEY = "bowtie-mcp:deployment"
 # Set to a random value made when a deployment is planned and kept only in its
@@ -106,12 +108,35 @@ def network(sess: boto3.Session, subnet_id: str | None = None) -> dict:
         raise AwsError("No usable subnet found.")
     subnet = subnets[0]
     vpc = ec2.describe_vpcs(VpcIds=[subnet["VpcId"]])["Vpcs"][0]
+    if not reaches_internet(ec2, subnet):
+        raise AwsError(
+            f"Subnet {subnet['SubnetId']} in {sess.region_name} has no working route to an internet gateway, "
+            "so a Controller there could not be reached or get its certificate. Nothing was created. Pass "
+            "a public subnet, or fix that subnet's route table."
+        )
     return {
         "vpc_id": subnet["VpcId"],
         "cidr": vpc["CidrBlock"],
         "subnet": subnet["SubnetId"],
         "zone": subnet["AvailabilityZone"],
     }
+
+
+def reaches_internet(ec2, subnet: dict) -> bool:
+    """Whether the subnet sends internet traffic to an internet gateway that
+    is there. A Controller needs that to be reached on its public address."""
+    tables = ec2.describe_route_tables(
+        Filters=[{"Name": "association.subnet-id", "Values": [subnet["SubnetId"]]}]
+    )["RouteTables"]
+    if not tables:  # no table of its own: the VPC's main table applies
+        tables = ec2.describe_route_tables(
+            Filters=[{"Name": "vpc-id", "Values": [subnet["VpcId"]]}, {"Name": "association.main", "Values": ["true"]}]
+        )["RouteTables"]
+    for table in tables[:1]:
+        for route in table.get("Routes", []):
+            if route.get("DestinationCidrBlock") == "0.0.0.0/0":
+                return str(route.get("GatewayId", "")).startswith("igw-") and route.get("State") == "active"
+    return False
 
 
 def find_zone(sess: boto3.Session, hostname: str) -> dict | None:
@@ -183,6 +208,28 @@ def plan_lines(dep: dict) -> list[str]:
         "1 security group open to the internet on TCP 443 and TCP 80, and on UDP 443 (the tunnel) "
         "once the controller's access rules are set",
     ]
+
+
+def image_for_version(sess: boto3.Session, version: str) -> dict:
+    """Bowtie's image of one exact release, for a Controller that must match
+    the cluster it joins."""
+    if not re.fullmatch(r"\d{2}\.\d{2}\.\d{3}", str(version)):
+        raise AwsError(f"Release {display(version, 40)} has no published image; only released versions do.")
+    images = sess.client("ec2").describe_images(
+        Owners=[BOWTIE_ACCOUNT],
+        Filters=[
+            {"Name": "name", "Values": [f"bowtie-controller-amazon-{version}"]},
+            {"Name": "state", "Values": ["available"]},
+            {"Name": "architecture", "Values": ["x86_64"]},
+        ],
+    )["Images"]
+    if len(images) != 1:
+        raise AwsError(
+            f"Bowtie's image for release {version} is not available in {sess.region_name}, so a Controller "
+            "matching the cluster cannot be started there."
+        )
+    return {"id": images[0]["ImageId"], "name": images[0]["Name"], "version": version,
+            "root_device": images[0].get("RootDeviceName", "/dev/xvda")}
 
 
 def ensure_firewall(sess: boto3.Session, name: str, net: dict, dep_id: str | None = None) -> str:

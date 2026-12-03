@@ -15,6 +15,8 @@ import time
 
 import httpx
 
+from . import validate
+
 BOWTIE_PROJECT = "bowtie-works"
 IMAGE_FAMILY = "bowtie-controller"
 DEFAULT_TYPE = "e2-medium"
@@ -138,6 +140,21 @@ def latest_image(gcp: Gcp) -> dict:
         raise GcpError("Bowtie's controller image family is not visible to this account.")
     version = (image.get("labels") or {}).get("version", "").replace("-", ".").replace("_", ".")
     return {"id": image["selfLink"], "name": image["name"], "version": version or image["name"]}
+
+
+def image_for_version(gcp: Gcp, version: str) -> dict:
+    """Bowtie's image of one exact release, for a Controller that must match
+    the cluster it joins."""
+    if not re.fullmatch(r"\d{2}\.\d{2}\.\d{3}", str(version)):
+        raise GcpError(f"Release {validate.display(version, 40)} has no published image; only released versions do.")
+    name = "bowtie-controller-gce-" + str(version).replace(".", "-")
+    image = gcp.call("GET", f"{COMPUTE}/projects/{BOWTIE_PROJECT}/global/images/{name}", ok_missing=True)
+    if not image or (image.get("deprecated") or {}).get("state") in ("DEPRECATED", "OBSOLETE", "DELETED"):
+        raise GcpError(
+            f"Bowtie's image for release {version} is not available, so a Controller matching the "
+            "cluster cannot be started."
+        )
+    return {"id": image["selfLink"], "name": image["name"], "version": version}
 
 
 def network(gcp: Gcp, subnet: str | None = None) -> dict:

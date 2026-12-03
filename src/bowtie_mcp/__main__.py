@@ -134,6 +134,54 @@ def _connect(args) -> int:
     return 0
 
 
+def _sync_key(args) -> int:
+    """Keep a cluster's sync key, typed here and never shown, so that a new
+    Controller can be added to it."""
+    from . import cluster
+
+    dep = state.load(args.name)
+    if dep.get("joins"):
+        print(f"'{args.name}' was added to cluster '{dep['joins']['cluster']}'; give that name instead.", file=sys.stderr)
+        return 1
+    host = validate.hostname(dep.get("hostname"))
+    print(
+        f"The sync key is the BOWTIE_SYNC_PSK value on {host} and the cluster's other Controllers, in a\n"
+        "file under /etc/bowtie-server.d/ or in /etc/default/bowtie-server. It is not shown as you type."
+    )
+    key = getpass.getpass("Sync key: ").strip()
+    if not key or any(ch.isspace() for ch in key):
+        print("No key was given, or it has spaces in it. Nothing was stored.", file=sys.stderr)
+        return 1
+    if any(ch in key for ch in "\"'\\$#;`") or not key.isprintable() or not key.isascii():
+        print(
+            "That key has characters (quotes, backslashes, $, #, ; or `) that a new Controller's settings "
+            "file would read differently. Type the value as the Controller uses it, without quotes. "
+            "Nothing was stored.",
+            file=sys.stderr,
+        )
+        return 1
+    if key == cluster.DEFAULT_SYNC_KEY:
+        print(
+            "That is the value a Controller runs with when nobody set a key. A cluster on it cannot take "
+            "another Controller. Nothing was stored.",
+            file=sys.stderr,
+        )
+        return 1
+    verdict = cluster.check_sync_key(host, key)
+    if verdict == "wrong":
+        print(f"{host} says that is not its sync key. Nothing was stored.", file=sys.stderr)
+        return 1
+    state.set_secret(args.name, "sync_key", key)
+    if verdict == "right":
+        print(f"{host} confirmed the key. It is stored in {state.secret_store()}.")
+    else:
+        print(
+            f"Stored in {state.secret_store()}. {host} could not confirm it (it may run a release older "
+            "than 26.10.001); a wrong key shows up when a new Controller cannot join."
+        )
+    return 0
+
+
 def _list(_args) -> int:
     rows = deploy.list_all()
     if not rows:
@@ -201,6 +249,9 @@ def main(argv: Sequence[str] | None = None) -> int | None:
     p.add_argument("--url", required=True, help="https://controller.example.com")
     p.add_argument("--email", required=True, help="a local admin's email")
     p.set_defaults(fn=_connect)
+    p = sub.add_parser("sync-key", help="keep a cluster's sync key, typed at a hidden prompt, so Controllers can be added")
+    p.add_argument("name")
+    p.set_defaults(fn=_sync_key)
     p = sub.add_parser("list", help="list deployments")
     p.set_defaults(fn=_list)
     p = sub.add_parser("status", help="show and advance a deployment")

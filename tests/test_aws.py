@@ -113,3 +113,34 @@ def test_everything_but_the_address_can_be_removed_and_the_address_released_late
     # later, when the name can no longer lead to it
     removed = aws.destroy(Session(ec2), "acme", DEP_ID, before_release=lambda: waited.append(True))
     assert removed == ["address 203.0.113.10"] and ec2.did[-1] == ("release", "eipalloc-1") and waited == [True]
+
+
+# -- a subnet a Controller can be reached in ---------------------------------------------------
+
+
+class Routes:
+    def __init__(self, own=None, main=None):
+        self.own, self.main = own, main
+
+    def describe_route_tables(self, Filters):
+        names = {f["Name"] for f in Filters}
+        table = self.own if "association.subnet-id" in names else self.main
+        return {"RouteTables": [{"Routes": table}] if table is not None else []}
+
+
+SUBNET = {"SubnetId": "subnet-1", "VpcId": "vpc-1"}
+LOCAL = {"DestinationCidrBlock": "172.31.0.0/16", "GatewayId": "local", "State": "active"}
+
+
+@pytest.mark.parametrize("own, main, reaches", [
+    (None, [LOCAL, {"DestinationCidrBlock": "0.0.0.0/0", "GatewayId": "igw-1", "State": "active"}], True),
+    ([LOCAL, {"DestinationCidrBlock": "0.0.0.0/0", "GatewayId": "igw-1", "State": "active"}], [LOCAL], True),
+    # What the lab account's default network in us-east-2 had: its NAT gateway deleted, the route left behind.
+    (None, [LOCAL, {"DestinationCidrBlock": "0.0.0.0/0", "NatGatewayId": "nat-1", "State": "blackhole"}], False),
+    (None, [LOCAL, {"DestinationCidrBlock": "0.0.0.0/0", "NatGatewayId": "nat-1", "State": "active"}], False),
+    (None, [LOCAL, {"DestinationCidrBlock": "0.0.0.0/0", "GatewayId": "igw-1", "State": "blackhole"}], False),
+    ([LOCAL], [LOCAL, {"DestinationCidrBlock": "0.0.0.0/0", "GatewayId": "igw-1", "State": "active"}], False),
+    (None, [LOCAL], False),
+])
+def test_a_controller_is_placed_only_where_the_internet_can_reach_it(own, main, reaches):
+    assert aws.reaches_internet(Routes(own, main), SUBNET) is reaches
