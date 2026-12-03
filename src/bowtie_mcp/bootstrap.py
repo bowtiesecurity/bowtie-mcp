@@ -292,9 +292,9 @@ def require_controller_approval(ctl: Controller) -> str:
     """Make a Controller that asks to join wait for an admin's approval.
 
     The image lets in any Controller that presents the cluster's sync key.
-    These tools start Controllers without one, but a key set later must not
-    be enough on its own. A configuration that cannot be read is an error,
-    so the deployment is not reported ready without this setting."""
+    Holding the key must not be enough on its own. A configuration that
+    cannot be read is an error, so the deployment is not reported ready
+    without this setting."""
     config = ctl.get("/organization/config")
     if not isinstance(config, dict) or not config:
         raise ControllerError("The controller did not return its configuration, so the approval setting was not checked.")
@@ -307,6 +307,13 @@ def require_controller_approval(ctl: Controller) -> str:
     return "required"
 
 
+def made_by_wizard(dep: dict) -> bool:
+    """Whether the Controller was set up through its setup wizard, which makes
+    the organization's defaults itself, rather than started unattended."""
+    default = "wizard" if dep.get("naming") == "bowtie_direct" else "unattended"
+    return dep.get("first_boot", default) == "wizard"
+
+
 def run(ctl: Controller, dep: dict) -> dict:
     """Run after the controller first answers. Closing open access goes first."""
     done: dict = {"default_rule": close_open_rules(ctl)}
@@ -317,7 +324,7 @@ def run(ctl: Controller, dep: dict) -> dict:
         done["telemetry"] = "left on"
     done["controller_approval"] = require_controller_approval(ctl)
     cidr = (dep.get("network") or {}).get("cidr")
-    if dep.get("naming") != "bowtie_direct" and cidr:
+    if not made_by_wizard(dep) and cidr:
         # The setup wizard creates these itself; an unattended boot does not.
         domain = dep["hostname"].split(".", 1)[1]
         done["organization"] = name_organization(ctl, dep.get("org_name"), domain)

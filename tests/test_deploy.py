@@ -17,6 +17,7 @@ class FakeCloud:
     DNS_SERVICE = "Route 53"
     RECORD_TTL = 0
     CONFIRMS_REMOVAL = True  # like Route 53: it says when a removal has reached all its name servers
+    WIZARD_OVER_TLS = False  # like Google Cloud: the first Controller starts unattended
 
     def __init__(self, zone=None):
         self.ttl = 0             # the lifetime the record has in the zone

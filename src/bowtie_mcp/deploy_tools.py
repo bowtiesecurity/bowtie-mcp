@@ -85,12 +85,13 @@ def plan_controller(
     for apply_deployment; deployment_status then follows it as for any
     deployment, and approves it into the cluster when it asks to join.
 
-    `cluster` is the deployment to add to, normally one attached with
-    `bowtie-mcp connect`. These tools must hold its sync key: the user types
-    it once in their own terminal with `bowtie-mcp sync-key <cluster>`. If
-    the plan says the key is missing, tell the user that; never ask them to
-    put the key in the conversation. Deployments these tools made have no
-    sync key, so nothing can be added to them.
+    `cluster` is the deployment to add to: one these tools deployed on AWS,
+    or one attached with `bowtie-mcp connect`. These tools must hold its
+    sync key: they do for a deployment they made on AWS; for an attached
+    cluster, the user types it once in their own terminal with
+    `bowtie-mcp sync-key <cluster>`. If the plan says the key is missing,
+    tell the user that; never ask them to put the key in the conversation.
+    The new Controller can be added on AWS only, for now.
 
     `name` is a new label for the added Controller. `hostname` is the DNS
     name it answers on, in the user's own domain. `site` is the name of an

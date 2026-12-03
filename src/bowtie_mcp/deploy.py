@@ -3,9 +3,12 @@
 A deployment moves through phases, and every call picks up where the last one
 stopped, so a failed or interrupted step can simply be run again:
 
-    own domain:     planned -> awaiting_dns -> booting -> ready
-    bowtie.direct:  planned -> wizard_key -> wizard_name -> wizard_dns
-                            -> wizard_admin -> booting -> ready
+    own domain, AWS:  planned -> awaiting_dns -> wizard_key -> wizard_name
+                              -> wizard_dns -> wizard_admin -> booting -> ready
+    own domain, Google Cloud (unattended):
+                      planned -> awaiting_dns -> booting -> ready
+    bowtie.direct:    planned -> wizard_key -> wizard_name -> wizard_dns
+                              -> wizard_admin -> booting -> ready
     joining a cluster (one more Controller for an existing deployment):
                     planned -> awaiting_dns -> join_key -> join_name -> join_dns
                             -> join_ask -> joining -> ready
@@ -39,10 +42,15 @@ SYNC_KEY_HOWTO = (
     "/etc/default/bowtie-server on any of the cluster's Controllers. These tools never show it."
 )
 NO_SYNC_KEY_HERE = (
-    "Controllers these tools deploy are started without a sync key, because a Controller that has one "
-    "serves the organization's whole database to anyone who presents it, and start-up data is readable "
-    "by anyone who can read the instance's settings. So '{cluster}' has none, and no Controller can be "
-    "added to it."
+    "'{cluster}' was deployed without a sync key, so no Controller can be added to it. These tools give "
+    "a new deployment a key only through its setup wizard, never in start-up data: a Controller that "
+    "holds the key serves the organization's whole database to anyone who presents it. On Google Cloud "
+    "the image's wizard cannot be used safely, and deployments made before this version have none."
+)
+NO_WIZARD_HERE = (
+    "Adding a Controller on {cloud} is not supported yet. The new Controller is given the cluster's sync "
+    "key through its setup wizard, and on {cloud} the image's wizard did not offer its temporary "
+    "certificate in tests, so the key could not be sent to it safely. Add it on AWS instead."
 )
 
 
@@ -221,6 +229,10 @@ def _plan(
         "dns": {"hostname": hostname, "zone_id": zone["id"], "zone": zone["name"]} if zone else None,
         "telemetry": telemetry,
         "starter_access": starter_access,
+        # Set up through the setup wizard where the image allows it: then the
+        # Controller is given a sync key without one ever being in start-up
+        # data, and more Controllers can be added to it later.
+        "first_boot": "wizard" if bowtie_direct or getattr(cloud, "WIZARD_OVER_TLS", False) else "unattended",
         "created_at": int(time.time()),
         # A new plan gets new ids. Applying needs the id of the plan the user
         # was shown, so a plan made afterwards cannot be applied in its place.
@@ -281,16 +293,28 @@ def _after_boot(dep: dict) -> list[str]:
     steps = []
     if not dep["telemetry"]:
         steps.append("Usage telemetry to Bowtie is switched off.")
-    if dep["naming"] != "bowtie_direct":
+    wizard_made = bootstrap.made_by_wizard(dep)
+    if not wizard_made:
         steps.append(
             "The defaults the setup wizard would have created are added: private addresses for "
             "devices and a DNS entry for the controller's domain."
+        )
+    if wizard_made:
+        steps.append(
+            "A sync key is made for this deployment and kept on this computer, so Controllers can be added "
+            "to it later (plan_controller). It goes to the controller only with the admin password, over its "
+            "trusted name, and never in start-up data."
+        )
+    else:
+        steps.append(
+            "No sync key is set: on Google Cloud there is no safe way to give the controller one, so no "
+            "Controller can be added to this deployment later."
         )
     steps.append(
         "A Controller that later asks to join this one needs an admin's approval. Out of the box, any "
         "Controller holding the cluster's sync key is let in without it."
     )
-    if dep["naming"] == "bowtie_direct":
+    if wizard_made:
         steps.append(
             "The setup wizard's own default rule, which lets every approved device reach "
             "everything, is switched off (not deleted) before anything else."
@@ -313,14 +337,20 @@ def _disclosure(dep: dict) -> list[str]:
         lines.append(
             "Because you chose a bowtie.direct name, the controller also sends Bowtie its hostname, "
             "public IP address and organization name so the DNS record can be created, and asks a "
-            "third-party service (api.ipify.org) for its own public address. Using your own domain "
-            "avoids both."
+            "third-party service (api.ipify.org) for its own public address."
         )
+    elif bootstrap.made_by_wizard(dep):
         lines.append(
-            "With this option the first setup steps go to the controller's bare address, over a "
-            "connection pinned to the certificate the controller prints on its own console. If "
-            "the controller does not offer that certificate, setup stops and nothing is sent. "
-            "The admin password is only sent once the controller has a trusted certificate."
+            "The controller is set up through its setup wizard, which checks its name with Bowtie's setup "
+            "service: it sends Bowtie its hostname, public IP address and organization name, and asks a "
+            "third-party service (api.ipify.org) for its own public address."
+        )
+    if bootstrap.made_by_wizard(dep):
+        lines.append(
+            "The first setup steps go to the controller's bare address, over a connection pinned to the "
+            "certificate the controller prints on its own console. If the controller does not offer that "
+            "certificate, setup stops and nothing is sent. The admin password and the sync key are only "
+            "sent once the controller has a trusted certificate for its name."
         )
     if dep["telemetry"]:
         lines.append(
@@ -402,6 +432,8 @@ def _plan_join(
     route_network: bool,
 ) -> dict:
     cloud = _provider(cloud_name)
+    if not getattr(cloud, "WIZARD_OVER_TLS", False):
+        raise DeployError(NO_WIZARD_HERE.format(cloud=CLOUDS[cloud_name]))
     hostname = str(hostname or "").strip().rstrip(".").lower()
     if not HOSTNAME_RE.match(hostname):
         raise DeployError(
@@ -692,6 +724,8 @@ def _launch(name: str, dep: dict, user_data: str | None = None, phase: str = "bo
         # Nothing about the cluster goes in start-up data. The new Controller
         # waits in its setup wizard, and the key is handed over there.
         user_data, phase = cloudinit.wizard(), "join_key"
+    if user_data is None and bootstrap.made_by_wizard(dep):
+        user_data, phase = cloudinit.wizard(), "wizard_key"
     if user_data is None:
         # The hash is salted, so making it again would give a different
         # launch request, and a cloud that is asked twice for "the same"
@@ -713,6 +747,30 @@ def _launch(name: str, dep: dict, user_data: str | None = None, phase: str = "bo
 
 def _setup(name: str, dep: dict) -> wizard.Setup:
     return wizard.Setup(dep["address"]["ip"], state.get_secret(name, "setup_key"), dep["wizard_pins"])
+
+
+def _name_in_wizard(setup: wizard.Setup, current: dict, hostname: str, extra: dict | None = None) -> None:
+    """Give a Controller in its setup wizard the name planned for it, in a
+    domain the user controls, and have it check that name."""
+    label, domain = hostname.split(".", 1)
+    wanted = {"hostname": label, "domain": domain, **(extra or {})}
+
+    def took(s: dict) -> bool:
+        return (s["hostname"].get("value"), s.get("domain")) == (label, domain) and all(
+            s.get(key) == value for key, value in (extra or {}).items()
+        )
+
+    if not current["hostname"].get("ready_to_dns"):
+        if not took(current):
+            current = setup.exchange([{"type": "update-setup-configuration", "value": wanted}], took)
+        if wizard.fqdn_of(current) != hostname:
+            raise DeployError(f"The controller did not take the name {hostname}.")
+        setup.exchange([{"type": "finalize-dns"}], lambda s: s["hostname"].get("ready_to_dns"))
+    elif wizard.fqdn_of(current) != hostname:
+        raise DeployError(
+            "The controller's setup had already settled on a name these tools did not ask for. "
+            "Remove this deployment and deploy again."
+        )
 
 
 def _advance_wizard(name: str, dep: dict) -> None:
@@ -739,6 +797,11 @@ def _advance_wizard(name: str, dep: dict) -> None:
                 f"{dep['address']['ip']}. The name would be registered to the wrong address. "
                 "Remove this deployment and deploy again."
             )
+        if dep["naming"] != "bowtie_direct":
+            _name_in_wizard(setup, current, dep["hostname"], {"org_name": dep.get("org_name") or "Demonstration"})
+            dep["phase"] = "wizard_dns"
+            state.save(name, dep)
+            return
         if not current["hostname"].get("ready_to_dns"):
             # Sending the organization name re-rolls the random part of the
             # name every time, so it is sent at most once.
@@ -787,6 +850,14 @@ def _advance_wizard(name: str, dep: dict) -> None:
         if not setup.finished(fqdn):
             current = setup.state()
             nic, address = wizard.first_interface(current)
+            # Made once and kept, so a repeated step sends the same key. The
+            # Controller saves it as its sync key; Controllers added later
+            # prove themselves with it.
+            key = state.get_secret(name, "sync_key")
+            if not key:
+                key = cloudinit.new_sync_key()
+                state.set_secret(name, "sync_key", key)
+            redact.remember(key)
             ready = setup.exchange_on_name(
                 fqdn,
                 [{
@@ -795,6 +866,7 @@ def _advance_wizard(name: str, dep: dict) -> None:
                         "owners": {dep["admin_email"]: {"password": state.get_secret(name, "admin_password")}},
                         "nic": [nic, address],
                         "site_range": dep["network"]["cidr"],
+                        "psk": key,
                     },
                 }],
                 lambda s: s.get("ready_to_initialize"),
@@ -912,21 +984,7 @@ def _advance_join_setup(name: str, dep: dict) -> None:
             )
         dep["identity"] = mine
         state.save(name, dep)
-        label, domain = dep["hostname"].split(".", 1)
-        if not current["hostname"].get("ready_to_dns"):
-            if (current["hostname"].get("value"), current.get("domain")) != (label, domain):
-                current = setup.exchange(
-                    [{"type": "update-setup-configuration", "value": {"hostname": label, "domain": domain}}],
-                    lambda s: (s["hostname"].get("value"), s.get("domain")) == (label, domain),
-                )
-            if wizard.fqdn_of(current) != dep["hostname"]:
-                raise DeployError(f"The new Controller did not take the name {dep['hostname']}.")
-            setup.exchange([{"type": "finalize-dns"}], lambda s: s["hostname"].get("ready_to_dns"))
-        elif wizard.fqdn_of(current) != dep["hostname"]:
-            raise DeployError(
-                "The new Controller's setup had already settled on a name these tools did not ask for. "
-                "Remove this deployment and add the Controller again."
-            )
+        _name_in_wizard(setup, current, dep["hostname"])
         dep["phase"] = "join_dns"
         state.save(name, dep)
 
@@ -1089,10 +1147,15 @@ def _describe_status(dep: dict, problem: str | None = None) -> dict:
         out["minutes_since_launch"] = round(waited / 60, 1)
         out["doing"] = {
             "wizard_key": "Waiting for the new controller to print its one-time setup key on its console.",
-            "wizard_name": "Reserving the bowtie.direct name.",
+            "wizard_name": (
+                "Reserving the bowtie.direct name." if dep["naming"] == "bowtie_direct"
+                else "Giving the controller its name."
+            ),
             "wizard_dns": (
                 "Waiting for Bowtie's service to create the name, then for its certificate. "
                 "Usually under a minute; it can take about 20 minutes."
+                if dep["naming"] == "bowtie_direct"
+                else "Waiting for the controller's name to be confirmed and its certificate issued."
             ),
             "wizard_admin": "Creating the admin account and finishing setup.",
         }[phase]

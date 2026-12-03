@@ -27,6 +27,12 @@ def hash_password(password: str) -> str:
     ).decode()
 
 
+def new_sync_key() -> str:
+    """A cluster's sync key: 256 random bits, in characters the Controller's
+    settings file takes as they are."""
+    return secrets.token_urlsafe(32)
+
+
 def unattended(hostname: str, admin_email: str, password_hash: str) -> str:
     """Skip the setup wizard, set the endpoint name and seed the first admin.
 
