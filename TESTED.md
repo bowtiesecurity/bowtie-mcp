@@ -12,8 +12,9 @@ plans and changes are bound to what was shown, how cloud resources and DNS
 records are found and removed, and how a new Controller is reached while it
 is set up.
 
-Run against real things on 2026-12-02 with the code as released (lab AWS
-account, Controller and client release 26.11.003):
+Run against real things on 2026-12-02 with the code as released (a lab AWS
+account and a Google Cloud project of our own, Controller and client release
+26.11.003):
 
 | Path | Result |
 |---|---|
@@ -22,6 +23,8 @@ account, Controller and client release 26.11.003):
 | Something else answering on the client's port (Linux) | With the client stopped and an ordinary user's program answering in its place, nothing was believed and nothing was prepared for approval. |
 | A client that is already set up (Linux) | A file in the form the client's own window writes, naming another Controller, was refused by the administrator step itself; the folder cannot be read without administrator rights there. A reinstall beside a settings file that names no Controller went ahead and stayed connected. |
 | Remove the deployment | The record's lifetime was first raised by hand to 240 seconds. The record went, Route 53 reported it gone from all its name servers about 30 seconds later, and the tool kept everything else and said when to come back. Called again, it released the address 243 seconds after that report. Nothing remained in the account. |
+| Deploy on Google Cloud, hostname in a Cloud DNS zone | Plan and apply into a named project; ready 1 minute 46 seconds after apply. The A record was created in the Cloud DNS zone. The firewall rule applied to the new instance only, held TCP 80 and 443 until the Controller confirmed its rules, then gained UDP 443. |
+| Remove it (Google Cloud) | The first call removed the record through Cloud DNS, read the change's status, and asked to be called again in about three minutes. The second released the address after that and removed the rest. Nothing of it remained in the project. |
 | Windows 11, checks only | Run in a temporary folder with the installed client left alone. The administrator step parses. Windows reports the Bowtie service as holding a connection to the real client's port, and not a listener of our own. The configuration rule gave the expected answer in 40 of 40 cases, the same cases the other two implementations are tested with. The configuration is put back when the installer fails or cannot be started. |
 | macOS 26, checks only | macOS reports the Bowtie service as holding a connection to a real client's port, and not a listener of the user's own. The configuration rule finds the file a client set up through its own window keeps. |
 | The release's lock file | Built as the workflow builds it: installs by hash into an empty environment and starts the server. A wheel with any other hash is refused. |
@@ -46,7 +49,7 @@ Found by running it, and fixed:
 
 Not run against anything real in 0.2.1:
 
-- Anything on Google Cloud. The same changes were made there as on AWS and are covered only by tests. Cloud DNS reports a change as sent to its name servers, not as served by them, so two more minutes are allowed there before a record's lifetime starts to count.
+- A client connected to a Controller on Google Cloud, and a bowtie.direct name there. Cloud DNS reports a change as sent to its name servers, not as served by them, so two more minutes are allowed there before a record's lifetime starts to count; that is why removal there takes two calls.
 - A client install on Windows with the administrator step as released, and recognition and approval there. The laptop was in use by another test, so only the checks above were run.
 - A full client install on macOS. The checks ran there; the install itself and the password prompt did not.
 - An RPM install, as opposed to its checks.

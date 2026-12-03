@@ -110,9 +110,10 @@ def destroy_deployment(name: str, confirm_name: str, accept_dangling_dns: bool =
 
     The DNS record these tools created goes first, and the address is given
     up only once the DNS provider confirms the record is gone and resolvers
-    can no longer be answering with it. That is usually a minute or two
-    inside this call. When it will be longer the answer says so under
-    "blocked" with nothing else removed; call again when it says to.
+    can no longer be answering with it. On AWS that is usually a minute or
+    two inside this call. On Google Cloud, and whenever it will be longer,
+    the answer says so under "blocked" with nothing else removed; call again
+    when it says to.
     """
     return deploy.destroy(name, confirm_name, accept_dangling_dns)
 
