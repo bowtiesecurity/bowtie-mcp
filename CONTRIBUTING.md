@@ -76,6 +76,8 @@ Nothing a tool does on first call changes the controller. A write tool returns a
 - Rule, destination, resource, user-group and device-approval changes go through `propose_change` in `access_tools.py`. Add new kinds in `policy.py`, and add the route to `_STEP_ROUTES` there.
 - Any other write is one API call, staged with `_change()` in `server.py`. The client method must be listed in `STAGED_CALLS`.
 - A staged record is bound to one Controller address and one signed-in user, is removed from the store before it runs, and lapses after 30 minutes.
+- Its preview is built from the exact calls it will make. It carries a mark of the Controller's state and is sealed to the server process that made it.
+- A tool that takes a list of objects names the fields it accepts (`_typed` in `server.py`). Free-form objects are not passed to the Controller.
 
 ## Rules for anything that arrives from outside
 

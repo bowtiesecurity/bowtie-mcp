@@ -6,31 +6,35 @@ Controller and client release: 26.11.003. Dates: 2026-12-01 and 2026-12-02.
 
 ## 0.2.1: what changed and what has been run
 
-0.2.1 is a hardening release. It changes how the client is installed, how this
-computer is recognised on the Controller, how plans and changes are bound to
-what was shown, how cloud resources are found and removed, and it removes the
-unencrypted fallback in first-time setup.
+0.2.1 is a hardening release after two security reviews of 0.2.0. It changes
+how the client is installed, how this computer is recognised, how plans and
+changes are bound to what was shown, how cloud resources are found and
+removed, and how a new Controller is reached while it is set up.
 
-Checked against real things:
+Run against real things on 2026-12-02, with the code as released (lab AWS
+account, Controller and client release 26.11.003):
 
 | Path | Result |
 |---|---|
-| Signature check, macOS | Bowtie's published `Bowtie.pkg` 26.11.003 is accepted as signed with Bowtie's Apple Developer ID. |
-| Signature check, Debian and Ubuntu | Bowtie's published `bowtie-service` and `bowtie-core` packages 26.11.003 are accepted as signed by Bowtie's release key. |
-| Signature check, RPM | Bowtie's published `bowtie-service` RPM 26.11.003 is accepted with rpm 4.18 and rpm 6.1. A copy with one byte changed and a copy with its signature removed are refused by both. |
-| Signature check, Windows | On a Windows 11 laptop, the query the code runs and the administrator step's own checks accept Bowtie's published `bowtie.msi` 26.11.003, and refuse a file signed by Microsoft and a different expected issuer. The laptop has no Python, so the PowerShell was run by hand, not through the package. |
-| The administrator step, as a program | It parses, and refuses a host name, file name, checksum or package type outside the expected form before touching anything. |
-| The release steps | The publish job's build and test steps were run locally from hash-pinned dependencies; the built wheel passed every test. |
+| Deploy on AWS, own domain | Plan, apply with the plan id, ready in about 2.5 minutes. A wrong plan id is refused. Every resource carries the deployment's own id. The admin sign-in went only to the reserved address, with the certificate checked against the name. The tunnel port opened only once the Controller's rules were set. |
+| Changes on a live Controller | A single change and a three-step rule change were prepared and applied. The state mark stayed steady while nothing changed. A second apply of the same change is refused, and so is an apply from another server process. |
+| Linux client (Ubuntu 24.04, headless) | Installed in 33 seconds: signature checked with the system's gpgv, administrator step through sudo. The computer recognised itself as the Controller's waiting device by id and key, was approved after the checks at apply, and reached the Controller's private address through the tunnel. A second Controller was refused by the administrator step itself. A reinstall kept it connected. Nothing was left behind. |
+| Windows client (Windows 11) | Installed in 15 seconds through the elevated step, signature checked. The state folder got an owner-only access list. Recognition, approval and the tunnel ran earlier the same day, before the last changes to approval. |
+| Remove the deployment | The DNS record went first, the zone confirmed it, and the address was given up a minute later. Nothing remained in the account. |
+| Administrator step on macOS, checks only | Run as root on a Mac without installing: accepts Bowtie's package, refuses one with a payload byte changed, refuses another signer, and refuses a Mac whose client belongs to another Controller. |
+| Administrator step for RPM, checks only | With rpm 4.18 and rpm 6.1: accepts Bowtie's package; refuses a changed one, one with its signature removed, another key and a wrong hash. |
+| Signature checks | Bowtie's published macOS, Windows, Debian and RPM installers are accepted. Forged Debian archives with an extra member are refused. |
+| HTTP mode | A real MCP client connects with the token and lists the tools; without it, with a wrong one, or with a foreign Host or Origin, it is refused. |
+| The release steps | The publish job's build and test steps were run locally from hash-pinned wheels; the built wheel passed every test. |
 
-Not yet run against anything real in 0.2.1:
+Not run against anything real in 0.2.1:
 
-- The new administrator step installing a client on macOS, Windows or Linux.
-- Recognising this computer by its tunnel key. It depends on the client's own `bowtie-cli wg` reporting the key, which has not been observed on a live client.
-- A deployment and removal with the new per-deployment ids and create-only DNS record.
-- The token-protected HTTP modes with a real MCP client.
+- Anything on Google Cloud. The same changes were made there as on AWS and are covered only by tests.
+- A full client install on macOS. The checking half of the administrator step ran there as root; the install itself and the password prompt did not.
+- Recognition and approval on Windows with the final code. The second Windows run met another test on the same laptop and was stopped.
+- An RPM install, as opposed to its checks.
 - A bowtie.direct deployment. Where a Controller does not offer its temporary certificate on its bare address, setup now stops; in 0.2.0 that case continued unencrypted.
-
-Until those have run, treat 0.2.0's results below as describing the old code paths.
+- A record made by 0.2.0. The refusal to change its cloud resources is covered only by tests.
 
 ## Run for real with 0.2.0
 
@@ -78,4 +82,4 @@ The deploy, client and rule-change modules were tested under another package nam
 
 ## Automated
 
-227 tests, passing on Python 3.11, 3.12 and 3.13. They use `pytest-httpx` and a stand-in controller whose answers were corrected to match a live one. `tests/test_hardening.py` has one test for each property the 0.2.0 security review found broken.
+372 tests, passing on Python 3.11, 3.12 and 3.13 against the built wheel. They use `pytest-httpx`, a stand-in controller whose answers were corrected to match a live one, and local TLS servers. `tests/test_hardening.py` has a test for each property the security reviews found broken.
