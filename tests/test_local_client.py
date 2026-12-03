@@ -914,7 +914,8 @@ def test_on_windows_the_far_end_must_belong_to_the_bowtie_service_process(monkey
     assert local_client._windows_held_by_the_service(50123) is True
     assert seen["env"]["BOWTIE_MCP_OUR_PORT"] == "50123" and "50123" not in " ".join(seen["command"])
     query = seen["command"][-1]
-    assert "Name='bowtie'" in query and "LocalSystem" in query and "OwningProcess" in query and "Established" in query
+    assert "Name=''bowtie''" in query and "LocalSystem" in query and "OwningProcess" in query and "Established" in query
+    assert '"' not in query  # nothing in it for a command line to mangle
     seen["says"] = ""
     assert local_client._windows_held_by_the_service(50123) is False
 

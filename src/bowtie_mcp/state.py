@@ -71,8 +71,9 @@ def _check_above(path: Path) -> None:
             raise StateError(f"{parent} belongs to another user, so state is not kept beneath it.")
         if info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX:
             raise StateError(
-                f"Other users can change {parent}, so state is not kept beneath it. Point "
-                "BOWTIE_MCP_HOME at a place only you can write."
+                f"{parent} can be changed by its group or by everyone, so state is not kept beneath "
+                "it. Make it writable only by you (chmod go-w), or point BOWTIE_MCP_HOME at a place "
+                "only you can write."
             )
 
 

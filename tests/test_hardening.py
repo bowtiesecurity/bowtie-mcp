@@ -557,7 +557,7 @@ def test_state_is_not_kept_beneath_a_folder_other_users_can_change(tmp_path, mon
     shared.mkdir()
     os.chmod(shared, 0o777)
     monkeypatch.setenv("BOWTIE_MCP_HOME", str(shared / "state"))
-    with pytest.raises(state.StateError, match="Other users can change"):
+    with pytest.raises(state.StateError, match="can be changed by its group or by everyone"):
         state.home()
     os.chmod(shared, 0o1777)  # like /tmp: only an entry's owner can move it
     assert state.home() == shared / "state"
@@ -581,7 +581,7 @@ def test_the_folders_that_are_checked_are_the_folders_that_are_used(tmp_path, mo
     os.chmod(loose, 0o777)
     (tmp_path / "via").unlink()
     (tmp_path / "via").symlink_to(loose)
-    with pytest.raises(state.StateError, match="Other users can change"):
+    with pytest.raises(state.StateError, match="can be changed by its group or by everyone"):
         state.load("acme")
     assert not (loose / "state").exists()  # refused before anything was made there
 

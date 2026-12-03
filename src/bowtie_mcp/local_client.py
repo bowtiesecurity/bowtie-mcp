@@ -997,7 +997,7 @@ def _mac_held_by_the_service(mine: int) -> bool:
 _WINDOWS_OWNER_QUERY = r"""
 $ErrorActionPreference = 'Stop'
 $rows = @(Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort ([int]$env:BOWTIE_MCP_STATUS_PORT) -RemoteAddress 127.0.0.1 -RemotePort ([int]$env:BOWTIE_MCP_OUR_PORT) -State Established)
-$service = Get-CimInstance -ClassName Win32_Service -Filter "Name='bowtie'"
+$service = Get-CimInstance -ClassName Win32_Service -Filter 'Name=''bowtie'''
 if ($rows.Count -eq 1 -and $service -and $service.State -eq 'Running' -and $service.StartName -eq 'LocalSystem' -and
     [int]$service.ProcessId -gt 0 -and [int]$rows[0].OwningProcess -eq [int]$service.ProcessId) { 'held by the Bowtie service' }
 """
