@@ -54,7 +54,8 @@ REDIRECTING_PEER = (
 SETUP_KEY_EXPOSURE = (
     "Until setup finishes, a few minutes after launch, anyone who can read this instance's console output "
     "in the cloud account, and can reach the instance, could use its one-time setup key too. Before "
-    "finishing, these tools check that the setup holds only what they gave it, and stop if it does not."
+    "finishing, these tools check that the setup holds only what they gave it, and once it runs that it "
+    "holds the sync key they gave it, and stop if not."
 )
 SETUP_TAMPERED = (
     "This Controller's setup was changed by something other than these tools ({what}), so setup was not "
@@ -895,7 +896,7 @@ def _advance_wizard(name: str, dep: dict) -> None:
             )
             if not ready.get("ready_to_initialize"):
                 return
-            _check_setup(ready, fqdn, owners={dep["admin_email"]}, peers=set(), pool=pool)
+            _check_setup(ready, fqdn, owners={dep["admin_email"]}, peers=set(), pool=pool, site={"type": "new"})
             setup.commit(fqdn)
         state.set_secret(name, "setup_key", "")
         dep["phase"] = "booting"
@@ -922,6 +923,14 @@ def _advance(name: str, dep: dict) -> None:
         try:
             if ctl.reachable():
                 ctl.login()
+                key = state.get_secret(name, "sync_key") if bootstrap.made_by_wizard(dep) else None
+                if key and cluster.check_sync_key(dep["hostname"], key) == "wrong":
+                    # The wizard never shows the key it holds; its setup key let
+                    # someone else change it after these tools sent theirs.
+                    raise DeployError(
+                        "The Controller does not hold the sync key these tools gave it, so its setup was changed by "
+                        "something other than these tools. It is not reported ready. Remove this deployment."
+                    )
                 dep["bootstrap"] = bootstrap.run(ctl, dep)
                 # The tunnel port opens last, after open access has been
                 # confirmed off: until then no tunnel can carry anything.
@@ -972,7 +981,7 @@ def _join_entry(current: dict, peer: str) -> dict:
     return {}
 
 
-def _check_setup(current: dict, fqdn: str, owners: set, peers: set, pool: str | None = None) -> None:
+def _check_setup(current: dict, fqdn: str, owners: set, peers: set, pool: str | None = None, site: dict | None = None) -> None:
     """Before a Controller's setup is finished, check it holds only what
     these tools gave it. Its setup key is printed on its console, and anyone
     who can read that and reach the Controller can change its setup."""
@@ -985,6 +994,12 @@ def _check_setup(current: dict, fqdn: str, owners: set, peers: set, pool: str | 
         found.append("the Controllers it asked to join; the sync key may have been sent to one of them, so change it")
     if pool is not None and current.get("ipv4_pool") != pool:
         found.append("its device address range")
+    if site is not None and current.get("site_configuration") != site:
+        found.append("the site it is set up for")
+    if str(current.get("tls") or "").lower() != "acme":
+        found.append("how it gets its certificate")
+    if any(current.get(key) for key in ("sso_files", "sso_cert_files", "scrape_config_files", "otel_config_present")):
+        found.append("files uploaded to it (sign-in, monitoring or telemetry settings)")
     if found:
         raise DeployError(SETUP_TAMPERED.format(what="; ".join(found)))
 
@@ -1122,7 +1137,8 @@ def _advance_join(name: str, dep: dict) -> None:
         member = dep["member"]
         if not dep.get("approved"):
             try:
-                _check_setup(_setup(name, dep).state(), dep["hostname"], owners=set(), peers={j["through"]})
+                _check_setup(_setup(name, dep).state(), dep["hostname"], owners=set(), peers={j["through"]},
+                             site={"type": "existing", "value": j["site"]["id"]})
             except DeployError:
                 cluster.refuse(ctl, identity)  # a cluster that lets Controllers in on the key alone took it already
                 raise
@@ -1137,7 +1153,8 @@ def _advance_join(name: str, dep: dict) -> None:
             if not current.get("ready_to_join"):
                 return
             try:
-                _check_setup(current, dep["hostname"], owners=set(), peers={j["through"]})
+                _check_setup(current, dep["hostname"], owners=set(), peers={j["through"]},
+                             site={"type": "existing", "value": j["site"]["id"]})
             except DeployError:
                 cluster.refuse(ctl, identity)  # not let in after all: its setup may have sent the key elsewhere
                 raise

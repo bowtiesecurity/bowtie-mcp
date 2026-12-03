@@ -272,9 +272,12 @@ def direct(monkeypatch, fake):
         "log": [], "roll": 4821, "live": False, "committed": False,
         "state": {"org_name": "Cool Ltd", "domain": "cool-ltd-1111.bowtie.direct", "tls_ok": False,
                   "hostname": {"value": "bt0", "public_ip": None, "test_ok": False, "ready_to_dns": False},
-                  "network_options": {}, "ready_to_initialize": False},
+                  "network_options": {}, "ready_to_initialize": False,
+                  "tls": "acme", "site_configuration": {"type": "new"}, "sso_files": []},
     }
     monkeypatch.setattr(deploy.wizard, "Setup", lambda ip, key, pins: FakeSetup(world))
+    world["key_verdict"] = "right"  # what the running Controller says of the stored sync key
+    monkeypatch.setattr(deploy.cluster, "check_sync_key", lambda host, key: world["key_verdict"])
 
     def controller_for(name):
         from bowtie_mcp.controller import Controller
@@ -504,9 +507,12 @@ def own(monkeypatch, fake):
         "log": [], "roll": 4821, "live": False, "committed": False,
         "state": {"org_name": "Cool Ltd", "domain": "cool-ltd-1111.bowtie.direct", "tls_ok": False,
                   "hostname": {"value": "bt0", "public_ip": None, "test_ok": False, "ready_to_dns": False},
-                  "network_options": {}, "ready_to_initialize": False},
+                  "network_options": {}, "ready_to_initialize": False,
+                  "tls": "acme", "site_configuration": {"type": "new"}, "sso_files": []},
     }
     monkeypatch.setattr(deploy.wizard, "Setup", lambda ip, key, pins: FakeSetup(world))
+    world["key_verdict"] = "right"  # what the running Controller says of the stored sync key
+    monkeypatch.setattr(deploy.cluster, "check_sync_key", lambda host, key: world["key_verdict"])
 
     def controller_for(name):
         from bowtie_mcp.controller import Controller
@@ -569,6 +575,8 @@ def test_an_own_domain_deployment_is_set_up_through_its_wizard_and_given_a_sync_
     (lambda s: s["owners"].update({"someone@else.example": {}}), "its first admin accounts"),
     (lambda s: s["join"].update({"https://elsewhere.example/": {"type": "initial"}}), "Controllers it asked to join"),
     (lambda s: s.update(ipv4_pool=None), "its device address range"),
+    (lambda s: s.update(sso_files=["idp.yaml"]), "files uploaded to it"),
+    (lambda s: s.update(tls="byo"), "how it gets its certificate"),
 ])
 def test_setup_changed_by_someone_else_is_not_finished(own, meddle, said):
     cloud, world, _plan = own
@@ -591,3 +599,17 @@ def test_where_the_images_wizard_cannot_be_used_the_plan_says_no_controller_can_
     plan = deploy.plan("plain", "gcp", "admin@example.com", hostname="bowtie.example.com", region="us-west1")
     assert any("No sync key is set" in step for step in plan["after_boot"])
     assert state.load("plain")["first_boot"] == "unattended"
+
+
+def test_a_controller_that_does_not_hold_the_key_it_was_given_is_not_called_ready(own):
+    # The wizard never shows its key: someone with the setup key could have replaced it after ours.
+    cloud, world, _plan = own
+    world["key_verdict"] = "wrong"
+    deploy.apply("acme", state.load("acme")["plan_id"])
+    cloud.console = CONSOLE.format(fp=":".join(["AB"] * 32))
+    world["state"]["hostname"].update(public_ip="203.0.113.10", test_ok=True)
+    world["state"].update(network_options={"ens5": ["172.31.5.9/20"]}, tls_ok=True)
+    world["live"] = True
+    for _ in range(6):
+        status = deploy.status("acme")
+    assert status["phase"] == "booting" and "does not hold the sync key" in status["problem"]
