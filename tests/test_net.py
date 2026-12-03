@@ -62,6 +62,7 @@ def machine(tmp_path):
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(cert, key)
     context.num_tickets = 0
     server.socket = context.wrap_socket(server.socket, server_side=True)
@@ -273,6 +274,8 @@ async def test_a_block_list_address_must_be_a_public_https_name(mock_client, ups
 
     answer = await server.upsert_dns_block_list(name="ads", upstream=upstream)
     if accepted:
-        assert answer.get("change_id") and "lists.example.org" in json.dumps(answer)
+        assert answer.get("change_id")
+        assert answer["would_do"][0]["sends"][0]["with"][0]["upstream"] == upstream
+        assert answer["warnings"][0] == "The Controller itself will download this list from lists.example.org, each time it refreshes."
     else:
         assert "https address on a public host name" in json.dumps(answer) and "change_id" not in answer

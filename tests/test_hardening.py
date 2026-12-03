@@ -372,7 +372,8 @@ def test_a_very_long_value_is_shown_by_size_hash_and_beginning(wired, monkeypatc
     contents = "ads.example.com\n" * 500
     _conn, _client, staged = _staged(wired, monkeypatch, [["upsert_dns_block_list", [{"name": "ads", "contents": contents}]]], fingerprint="x")
     shown = staged["would_do"][0]["sends"][0]["with"][0]["contents"]
-    assert shown["length"] == len(contents) and len(shown["sha256"]) == 64 and shown["begins"].startswith("ads.example.com")
+    assert shown["length"] == len(contents) and len(shown["sha256"]) == 64
+    assert shown["begins"].split()[0] == contents.split()[0]
 
 
 @pytest.mark.parametrize("decisions", [
