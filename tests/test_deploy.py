@@ -158,7 +158,7 @@ def _apply(name="acme"):
 
 def test_user_data_skips_the_wizard_and_seeds_only_a_hash():
     password = cloudinit.new_password()
-    text = cloudinit.unattended("bowtie.example.com", "admin@example.com", cloudinit.hash_password(password))
+    text = cloudinit.unattended("bowtie.example.com", "admin@example.com", cloudinit.hash_password(password), "k-1")
     assert text.startswith("#cloud-config\n")
     assert password not in text
     doc = yaml.safe_load(text)
@@ -170,6 +170,41 @@ def test_user_data_skips_the_wizard_and_seeds_only_a_hash():
     assert email == "admin@example.com"
     assert hashed.startswith("$argon2i$")  # the controller rejects $argon2id$
     assert verify_secret(hashed.encode(), password.encode(), Type.I)
+    # A sync key, so that more Controllers can join this one later; readable by root only.
+    (settings,) = [f for f in doc["write_files"] if f["path"] == "/etc/bowtie-server.d/bowtie-mcp.conf"]
+    assert settings["content"] == "BOWTIE_SYNC_PSK=k-1\n" and settings["permissions"] == "0600"
+    assert "/var/lib/bowtie/should-join.conf" not in files
+
+
+def test_a_joining_controller_is_told_where_to_join_its_site_and_the_key_and_gets_no_admin():
+    text = cloudinit.joining("bowtie-2.example.com", "https://bowtie.example.com", "11111111-2222-4333-8444-555555555555", "k-1")
+    doc = yaml.safe_load(text)
+    assert doc["fqdn"] == doc["hostname"] == "bowtie-2.example.com"
+    files = {f["path"]: f for f in doc["write_files"]}
+    assert files["/var/lib/bowtie/should-join.conf"]["content"] == 'entrypoint = "https://bowtie.example.com"\n'
+    settings = files["/etc/bowtie-server.d/bowtie-mcp.conf"]
+    assert settings["content"] == "SITE_ID=11111111-2222-4333-8444-555555555555\nBOWTIE_SYNC_PSK=k-1\n"
+    assert settings["permissions"] == "0600"
+    assert "/var/lib/bowtie/skip-gui-init" in files and "/var/lib/bowtie/init-users" not in files
+
+
+def test_a_controller_these_tools_deploy_makes_joining_controllers_wait_for_approval(cloud, fake, monkeypatch):
+    monkeypatch.setattr(deploy, "_resolves_to", lambda host, ip: True)
+    _plan()
+    _apply()
+    before = dict(fake.config)
+    assert deploy.status("acme")["phase"] == "ready"
+    assert fake.config == {**before, "allow_controller_approval_with_psk_only": False}  # nothing else lost
+    assert state.load("acme")["bootstrap"]["controller_approval"] == "required"
+    assert any("needs an admin's approval" in step for step in deploy._describe_plan(state.load("acme"))["after_boot"])
+
+
+def test_a_new_deployment_gets_a_sync_key_of_its_own_once(cloud):
+    _plan()
+    _apply()
+    key = state.get_secret("acme", "sync_key")
+    assert key and len(key) == 36 and key in cloud.user_data
+    assert "BOWTIE_SYNC_PSK" in cloud.user_data
 
 
 # -- plan / apply / status ----------------------------------------------------------------

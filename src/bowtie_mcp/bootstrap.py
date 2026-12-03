@@ -54,11 +54,15 @@ def _site_of_controller(org: dict, hostname: str) -> dict | None:
     return None
 
 
-def add_site_range(ctl: Controller, deployment: str, hostname: str, cidr: str) -> str:
-    """Tell the controller it can route to `cidr` (the network it sits in)."""
+def add_site_range(ctl: Controller, deployment: str, hostname: str, cidr: str, site_id: str | None = None) -> str:
+    """Tell the controller it can route to `cidr` (the network it sits in).
+    The site is the one given, or the one whose controller answers on `hostname`."""
     network = ipaddress.ip_network(cidr, strict=False)
     org = ctl.get("/organization") or {}
-    site = _site_of_controller(org, hostname)
+    if site_id:
+        site = next((s for s in org.get("sites") or [] if str(s.get("id")) == str(site_id)), None)
+    else:
+        site = _site_of_controller(org, hostname)
     if not site:
         return "skipped: could not tell which site this controller belongs to"
     # The id goes into a request path, so it must be an id and nothing else.
@@ -281,6 +285,28 @@ def close_open_rules(ctl: Controller) -> str:
     return "no allow-everything rule is in force"
 
 
+APPROVAL_FIELD = "allow_controller_approval_with_psk_only"
+
+
+def require_controller_approval(ctl: Controller) -> str:
+    """Make a Controller that asks to join wait for an admin's approval.
+
+    The image lets in any Controller that presents the cluster's sync key.
+    These tools put that key in the instance's start-up data, which anyone
+    who can read the instance's settings in the cloud account can read, so
+    holding the key alone must not be enough."""
+    config = ctl.get("/organization/config") or {}
+    if not config:
+        return "skipped: the controller did not return its configuration"
+    if config.get(APPROVAL_FIELD) is False:
+        return "already required"
+    # The endpoint replaces the whole configuration, so all of it goes back.
+    ctl.post("/organization/config", {**config, APPROVAL_FIELD: False})
+    if (ctl.get("/organization/config") or {}).get(APPROVAL_FIELD) is not False:
+        raise ControllerError("The controller did not keep the setting that new Controllers need approval.")
+    return "required"
+
+
 def run(ctl: Controller, dep: dict) -> dict:
     """Run after the controller first answers. Closing open access goes first."""
     done: dict = {"default_rule": close_open_rules(ctl)}
@@ -289,6 +315,7 @@ def run(ctl: Controller, dep: dict) -> dict:
         done["telemetry"] = "switched off" if changed else "already off"
     else:
         done["telemetry"] = "left on"
+    done["controller_approval"] = require_controller_approval(ctl)
     cidr = (dep.get("network") or {}).get("cidr")
     if dep.get("naming") != "bowtie_direct" and cidr:
         # The setup wizard creates these itself; an unattended boot does not.

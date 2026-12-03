@@ -67,6 +67,48 @@ def plan_deployment(
 
 
 @tool
+def plan_controller(
+    name: str,
+    cluster: str,
+    cloud: str,
+    hostname: str,
+    region: str = "",
+    site: str = "",
+    site_name: str = "",
+    instance_type: str = "",
+    subnet: str = "",
+    cloud_account: str = "",
+    route_network: bool = True,
+) -> dict:
+    """Work out what adding one more Controller to an existing deployment
+    would create and cost. Creates nothing. Returns the plan and a plan_id
+    for apply_deployment; deployment_status then follows it as for any
+    deployment, and approves it into the cluster when it asks to join.
+
+    `cluster` is the deployment to add to: one these tools deployed, or one
+    attached with `bowtie-mcp connect`. These tools must hold its sync key:
+    they do for a cluster they deployed; for any other, the user types it
+    once in their own terminal with `bowtie-mcp sync-key <cluster>`. If the
+    plan says the key is missing, tell the user that; never ask them to put
+    the key in the conversation.
+
+    `name` is a new label for the added Controller. `hostname` is the DNS
+    name it answers on, in the user's own domain. `site` is the name of an
+    existing site to add it to (for example a second Controller beside the
+    first); leave it empty for a new site, named `site_name`, such as for
+    another region. `route_network` (new site only) makes the new
+    Controller's cloud network reachable through it. `cloud`, `region`,
+    `subnet` and `cloud_account` are as for plan_deployment. The new
+    Controller runs the release the cluster runs.
+    """
+    return deploy.plan_join(
+        name, cluster, cloud, hostname, region=region or None, site=site or None, site_name=site_name or None,
+        instance_type=instance_type or None, subnet=subnet or None, cloud_account=cloud_account or None,
+        route_network=route_network,
+    )
+
+
+@tool
 def apply_deployment(name: str, plan_id: str) -> dict:
     """Create the cloud resources from the plan the user has agreed to: this
     costs money. `plan_id` is the id of the plan they were shown; a plan made
@@ -102,6 +144,12 @@ def destroy_deployment(name: str, confirm_name: str, accept_dangling_dns: bool =
     firewall rule, the DNS record it created) and its local records. The
     controller and everything configured on it are gone for good. Get the
     user's explicit agreement first; confirm_name must repeat the name.
+
+    For a Controller added with plan_controller, only that Controller goes:
+    its machine, then its records in the cluster, and for a site it was the
+    only Controller in, the route and the site these tools made for it. No
+    other Controller in the cluster is touched. A deployment that others
+    were added to is not removed until they have been.
 
     If a DNS record these tools did not create still points at the
     deployment's address, nothing is removed and the answer says why.

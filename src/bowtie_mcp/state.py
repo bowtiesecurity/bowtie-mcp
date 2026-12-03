@@ -385,7 +385,7 @@ def get_secret(name: str, key: str) -> str | None:
 def delete_secrets(name: str) -> None:
     ring = _keyring()
     if ring:
-        for key in ("admin_password", "admin_password_hash", "setup_key"):
+        for key in ("admin_password", "admin_password_hash", "setup_key", "sync_key"):
             try:
                 ring.delete_password(_SERVICE, f"{name}:{key}")
             except Exception:

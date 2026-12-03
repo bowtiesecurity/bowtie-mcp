@@ -53,6 +53,9 @@ class Connection:
 
 def _stored(name: str) -> Connection:
     dep = state.load(name)
+    if dep.get("joins"):
+        # A Controller these tools added to a cluster is managed as that cluster.
+        return _stored(dep["joins"]["cluster"])
     if dep.get("phase") != "ready":
         raise NoController(
             f"Deployment '{name}' is not ready yet (phase: {dep.get('phase')}). "
