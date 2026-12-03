@@ -157,16 +157,16 @@ These prompts come from your MCP client. The server cannot see whether a person 
 
 ## Naming a new controller
 
-- **Your own domain (default).** If the hostname is in a Route 53 or Cloud DNS zone in the same account, the record is created for you. Otherwise you add one A record and the deployment carries on when it resolves.
+- **Your own domain (default).** If the hostname is in a Route 53 or Cloud DNS zone in the same account, the record is created for you. Otherwise you add one A record and the deployment carries on when it resolves. On AWS the controller is set up through its own setup wizard, like the bowtie.direct option below: the wizard checks the name with Bowtie's setup service, and the controller is given a sync key so that Controllers can be added to it later. On Google Cloud it starts unattended, without a sync key.
 - **bowtie.direct (opt-in).** No DNS work; Bowtie assigns `bt0.<org>-NNNN.bowtie.direct`. This sends the hostname, public IP and organization name to Bowtie, and the controller asks api.ipify.org for its own address. The plan says so before anything is created. The first setup steps go only over a connection pinned to the certificate the controller prints on its own console; if the controller does not offer it, setup stops and you are asked to use your own domain. Bowtie's DNS keeps the name after the deployment is removed, so removal asks you to accept that first.
 
 An existing DNS record is never replaced. If the hostname already has an A record pointing somewhere else, the deployment stops and tells you.
 
 ## Adding a Controller to a deployment
 
-`plan_controller` plans one more Controller for a cluster that already runs: a second one beside the first in the same site, or one in another region as a new site. It is for a cluster you attached with `bowtie-mcp connect`, such as a production cluster set up by hand.
+`plan_controller` plans one more Controller for a cluster that already runs: a second one beside the first in the same site, or one in another region as a new site. It works for a deployment these tools made on AWS, and for one you attached with `bowtie-mcp connect`, such as a production cluster set up by hand. The new Controller is added on AWS.
 
-The new Controller has to prove itself to the others with the cluster's sync key (`BOWTIE_SYNC_PSK`). No API returns that key. Type it once in your own terminal:
+The new Controller has to prove itself to the others with the cluster's sync key (`BOWTIE_SYNC_PSK`). No API returns that key. A deployment these tools make on AWS gets one at first setup, handed to it through its setup wizard and kept on your computer. For an attached cluster, type it once in your own terminal:
 
 ```bash
 uvx bowtie-mcp sync-key prod
@@ -178,14 +178,14 @@ The plan reads the cluster first. The new Controller runs the release the cluste
 
 During setup the new Controller checks its name with Bowtie's setup service, which sees its hostname and public address, and asks api.ipify.org for its address, as any Controller joined from the web console does. While it waits, the cluster shows a temporary site named "Joining: <hostname>", which the new Controller removes once it has joined.
 
-Deployments these tools make are started without a sync key, so nothing can be added to them. A Controller that holds a sync key serves the organization's whole database to anyone who presents it, and start-up data can be read by anyone who can read the instance's settings.
+The sync key never goes in start-up data: a Controller that holds it serves the organization's whole database to anyone who presents it, and start-up data can be read by anyone who can read the instance's settings. On Google Cloud the image's setup wizard did not offer its temporary certificate in tests, so no key can be handed over safely there: deployments on Google Cloud get no sync key, and nothing is added on Google Cloud.
 
 ## What Bowtie receives
 
 - From this server: nothing. The controller image is looked up in your own cloud account. The client installer is an anonymous download. It is installed only if it matches its published SHA-256 and carries Bowtie's own signature (Apple Developer ID, Windows code signing, or Bowtie's Linux release key).
 - From a controller it deploys: what every Bowtie controller sends by default. The licence check from first boot (organization name, domain, controller address), and usage telemetry: organization and controller details, version and uptime, counts of devices by operating system, users, groups, rules and sites, and network and database health figures. No traffic content. Ask for telemetry off and it is switched off right after boot; one report may go out first.
-- With the bowtie.direct option: also the items listed above.
-- From a Controller added to a cluster: its hostname and public address, to Bowtie's setup service while it checks its name, and a request to api.ipify.org for its address.
+- From a controller set up through its setup wizard (on AWS, and with the bowtie.direct option): its hostname, public IP address and organization name, to Bowtie's setup service while it checks its name, and a request to api.ipify.org for its address. With bowtie.direct, Bowtie also creates the DNS record from them.
+- From a Controller added to a cluster: the same, while it checks its name.
 
 Your AI provider sees what the tools return.
 

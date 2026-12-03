@@ -1,9 +1,10 @@
 """Finish a controller's first-run setup wizard without a browser.
 
-Two paths use this. The bowtie.direct naming option, because that name is
-handed out by the wizard and nowhere else. And a Controller joining a
-cluster, because the wizard is how a new Controller gets the cluster's sync
-key without the key ever being written into the instance's start-up data.
+Every Controller these tools start on a cloud whose image allows it goes
+through the wizard: it is how a Controller gets a sync key, its own new one
+or the cluster's it joins, without the key ever being written into the
+instance's start-up data. The bowtie.direct naming option needs it anyway,
+because that name is handed out by the wizard and nowhere else.
 The one-time setup key and the temporary certificate's fingerprints are read
 from the instance's serial console, which only the cloud account can read.
 
@@ -110,8 +111,7 @@ _MAX_SETUP_BYTES = 1024 * 1024
 
 NO_CERTIFICATE = (
     "The controller did not offer its temporary certificate on its address, so setup was stopped "
-    "before the setup key could travel unencrypted. Remove this deployment and deploy it with a "
-    "hostname in your own domain instead of a bowtie.direct name."
+    "before the setup key could travel unencrypted. Remove this deployment."
 )
 
 

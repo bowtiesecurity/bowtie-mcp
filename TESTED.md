@@ -7,8 +7,8 @@ Controller and client release: 26.11.003. Dates: 2026-12-01 to 2026-12-03.
 ## 0.3.0: adding a Controller to a running deployment
 
 Run against real things on 2026-12-03 in a lab AWS account, Controller release 26.11.003, with the
-design that ships: the new Controller joins through its own setup wizard, and the sync key never goes
-in start-up data. A cluster with a sync key, made with the previous build of 0.3.0, stood in for a
+design that ships: on AWS every Controller these tools start is set up through its own setup wizard,
+and a sync key never goes in start-up data. A cluster with a sync key, made with the previous build of 0.3.0, stood in for a
 customer's cluster and required approval for joining Controllers. It was attached the way a customer
 attaches theirs: `bowtie-mcp connect`, then `bowtie-mcp sync-key`.
 
@@ -20,7 +20,9 @@ attaches theirs: `bowtie-mcp connect`, then `bowtie-mcp sync-key`.
 | A third Controller in a new site (us-east-1) | The site was made under its planned name before launch, and the Controller joined into it. Ready about 3.8 minutes after launch. No temporary site was left. |
 | A Controller stopped while waiting for approval (us-west-2) | While it waited, its record in the cluster showed no site, its device was pending with the reported key, and a temporary site "Joining: <hostname>" existed. Removing it took out its machine and its two records in the cluster, and named the temporary site for a person to remove, without removing it. |
 | Removing the added Controllers | Each removal took out its machine, address, firewall group and DNS record, then its device and Controller records in the cluster, and for the new site, the site. The original Controller and its records were untouched. Removing the attached cluster's record was refused while Controllers added to it remained. |
-| A first deployment with this build | Ready in about 1.5 minutes, with no sync key in its start-up data. It made joining Controllers wait for approval. Its whole-database endpoint refused a made-up key, and adding a Controller to it was refused with the reason. Removed cleanly. |
+| A first deployment, own domain on AWS, through the setup wizard | Ready about 4 minutes after apply. Start-up data read back from AWS: `#cloud-config {}`, no password hash. The Controller confirmed it holds the sync key these tools made and kept, and refused a made-up key. The organization got the domain; the wizard's allow-everything rule was switched off; joining Controllers need approval. |
+| A Controller added to that deployment | Planned against the deployment itself, no `sync-key` step. Joined its site and was ready about 3 minutes after apply. Both were then removed, the added one first; nothing remained. |
+| An unattended first deployment, without a sync key (the path Google Cloud takes; run on AWS) | Ready in about 1.5 minutes. Its whole-database endpoint refused a made-up key, and adding a Controller to it was refused with the reason. |
 
 An earlier run the same day, with a design that put the sync key in start-up data, also covered: a
 client tunnelled to three Controllers that kept reaching the site's network with the original
@@ -29,11 +31,13 @@ Controller's instance stopped; and planning refusing a subnet whose internet rou
 Found by running it, and fixed: a Controller that is still starting reports no site yet; the cluster
 called a new site "New Site" until its name was given to it; a subnet without a working internet route
 was accepted; a waiting Controller's record does not name the temporary site its setup makes, so
-removal points that site out by name instead of looking for it by id.
+removal points that site out by name instead of looking for it by id. The joined Controller removes that site itself, within a minute or two of joining.
 
 Not run against anything real in 0.3.0:
 
-- Adding a Controller on Google Cloud, or to a cluster on Google Cloud.
+- Anything on Google Cloud with this version. Adding a Controller there is refused: in earlier tests its image's setup wizard did not offer its temporary certificate. Its first deployments take the unattended path, as in 0.2.1.
+- A bowtie.direct deployment with the sync key now handed to it. Covered by tests.
+- Adding a Controller to a cluster on Google Cloud (the new Controller on AWS).
 - A cluster that lets Controllers in on the key alone, with this design. Covered by tests: the new Controller is still checked before it is told to join.
 - An admin rejecting the new Controller, or its device key changing during approval. Covered by tests.
 - A cluster with a large organization. How long joining takes, and the load it puts on the Controller it joins through, are unmeasured.

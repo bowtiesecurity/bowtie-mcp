@@ -172,6 +172,9 @@ RECORD_TTL = 60
 # Route 53 says when a change has reached all of its name servers (see
 # change_done), so a removal made here can be known to be complete.
 CONFIRMS_REMOVAL = True
+# The image's setup wizard offers its temporary certificate on its bare
+# address, so a Controller can be set up through it (see wizard.py).
+WIZARD_OVER_TLS = True
 
 
 def _id(dep_id: str | None) -> str:

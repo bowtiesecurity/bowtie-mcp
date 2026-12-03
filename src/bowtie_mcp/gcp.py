@@ -225,6 +225,10 @@ RECORD_TTL = 60
 # and says they may not have it yet. It offers nothing that says when they
 # do, so a removal made here is never known to be complete.
 CONFIRMS_REMOVAL = False
+# In both setup-mode launches tested, the image's setup wizard answered plain
+# HTTP on 443 instead of offering its temporary certificate, so nothing that
+# must stay secret can be sent to it there. Controllers start unattended.
+WIZARD_OVER_TLS = False
 
 
 def _id(dep_id: str | None) -> str:

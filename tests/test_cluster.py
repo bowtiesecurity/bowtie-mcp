@@ -214,6 +214,7 @@ def k2(monkeypatch):
     fake.resolves = resolves
 
     cloud = FakeCloud(zone={"id": "Z1", "name": "example.com"})
+    cloud.WIZARD_OVER_TLS = True  # like AWS
     cloud.asked_for = []
     cloud.image_for_version = lambda ctx, version: cloud.asked_for.append(version) or {**IMAGE, "version": version}
     real_provider = deploy._provider
@@ -338,12 +339,31 @@ def test_an_unreachable_controller_to_join_through_is_a_warning(k2, monkeypatch)
     assert any("could not reach https://bt0.example.com" in w for w in _plan()["warnings"])
 
 
-def test_a_deployment_these_tools_made_has_no_key_and_nothing_is_added_to_it(k2):
-    state.save("acme", {"name": "acme", "cloud": "aws", "phase": "ready", "hostname": "bt0.example.com",
+def test_a_deployment_made_without_a_key_takes_no_controller_and_says_why(k2):
+    state.save("acme", {"name": "acme", "cloud": "gcp", "phase": "ready", "hostname": "bt0.example.com",
                         "admin_email": "admin@example.com"})
-    with pytest.raises(deploy.DeployError, match="started without a sync key") as err:
+    with pytest.raises(deploy.DeployError, match="deployed without a sync key") as err:
         deploy.plan_join("west-2", "acme", "aws", "bt2.example.com", region="us-west-2", site="US West")
     assert "whole database" in str(err.value) and not state.exists("west-2")
+
+
+def test_a_deployment_these_tools_made_with_a_key_takes_another_controller(k2, monkeypatch):
+    state.save("acme", {"name": "acme", "cloud": "aws", "phase": "ready", "hostname": "bt0.example.com",
+                        "admin_email": "admin@example.com", "first_boot": "wizard"})
+    state.set_secret("acme", "admin_password", "correct-horse-battery-staple-91")
+    state.set_secret("acme", "sync_key", KEY)
+    plan = deploy.plan_join("west-2", "acme", "aws", "bt2.example.com", region="us-west-2", site="US West")
+    assert plan["joins_cluster"] == "acme" and state.load("west-2")["joins"]["cluster"] == "acme"
+    _apply()
+    assert _until("ready")["phase"] == "ready"
+    assert _sent(k2, "on_name")[0][2]["value"]["psk"] == KEY
+
+
+def test_no_controller_is_added_where_the_images_wizard_cannot_be_used(k2):
+    k2.cloud.WIZARD_OVER_TLS = False  # Google Cloud's image, as tested
+    with pytest.raises(deploy.DeployError, match="not supported yet") as err:
+        deploy.plan_join("west-2", "k2-prod", "gcp", "bt2.example.com", region="us-west1", site="US West")
+    assert "Google Cloud" in str(err.value) and not state.exists("west-2") and k2.cloud.did == []
 
 
 # -- starting it in its setup wizard --------------------------------------------------------------

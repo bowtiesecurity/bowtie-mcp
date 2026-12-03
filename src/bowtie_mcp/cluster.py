@@ -1,11 +1,12 @@
 """Adding a Controller to a cluster that already runs, and taking one out again.
 
 A cluster is any deployment these tools can sign in to whose Controllers
-share a sync key, such as one attached with `bowtie-mcp connect`. No API
-returns that key, so these tools hold it only after the person typed it in
-with `bowtie-mcp sync-key` in their own terminal. A Controller that holds it
-serves the organization's whole database to anyone who presents it, so it is
-sent only to the new Controller itself (see wizard.py), never in start-up data.
+share a sync key: one they set up through its wizard, which they gave the
+key, or one attached with `bowtie-mcp connect`, whose key the person typed
+in with `bowtie-mcp sync-key` in their own terminal. No API returns the key.
+A Controller that holds it serves the organization's whole database to
+anyone who presents it, so it is sent only to a Controller itself over its
+trusted name (see wizard.py), never in start-up data.
 
 Which site and release a new Controller gets is worked out here from the
 cluster's own answers. Nothing here touches a Controller these tools did not
