@@ -282,3 +282,61 @@ def test_policy_steps_only_reach_policy_routes():
     assert policy._STEP_ROUTES["DELETE"].match(f"/policy/{UUID}")
     assert not policy._STEP_ROUTES["DELETE"].match("/user/" + UUID)
     assert not policy._STEP_ROUTES["POST"].match("/policy/upsert_policy/../../user/upsert")
+
+
+# -- secrets, round two --------------------------------------------------------------------
+
+
+def test_a_credential_inside_a_basic_authorization_value_is_found():
+    redact.remember("s3cret-admin-pass")
+    header = base64.b64encode(b"admin@example.com:s3cret-admin-pass").decode()
+    assert header not in redact.text(f"upstream said: {header} was rejected")
+    twice = base64.b64encode(header.encode()).decode()
+    assert twice not in redact.text(f"blob={twice}")
+    as_hex = b"user:s3cret-admin-pass".hex()
+    assert as_hex not in redact.text(f"dump {as_hex}")
+    # text that merely looks encoded is left alone
+    assert redact.text("id 0123456789abcdef0123456789abcdef") == "id 0123456789abcdef0123456789abcdef"
+
+
+def test_a_short_password_is_hidden_where_it_stands_alone_and_does_not_wreck_other_words():
+    redact.remember("admin")
+    assert redact.text("password was admin, sent to admin@example.com") == "password was <hidden>, sent to <hidden>@example.com"
+    assert redact.text("administrator and admins are roles") == "administrator and admins are roles"
+
+
+@pytest.mark.parametrize("line, gone", [
+    ("GET /x Authorization: Bearer abc.def.ghi-123456", "abc.def.ghi-123456"),
+    ("proxy-authorization: Basic dXNlcjpwYXNzd29yZA==", "dXNlcjpwYXNzd29yZA=="),
+    ("Set-Cookie: user=0123456789abcdef; Path=/", "0123456789abcdef"),
+    ("login failed for bob password=hunter2-long", "hunter2-long"),
+    ('{"client_secret": "zzzz-yyyy-xxxx"}', "zzzz-yyyy-xxxx"),
+    ("token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcDEF123456", "eyJhbGciOiJIUzI1NiJ9"),
+    ("key bts1_AbCdEf0123456789 used", "bts1_AbCdEf0123456789"),
+    ("-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk\n-----END OPENSSH PRIVATE KEY-----", "b3BlbnNzaC1rZXk"),
+])
+def test_text_shaped_like_a_credential_is_hidden_even_if_never_seen_before(line, gone):
+    assert gone not in redact.text(line)
+
+
+def test_ordinary_text_is_left_as_it_is():
+    for line in ("The controller is live. install_client connects this computer to it.",
+                 "mcp-test@rock.associates may reach 172.31.0.0/16",
+                 "device 250ed75c-ed30-4254-bce8-f48068841850 is pending",
+                 "public key J+3YaKAagfK53SqKEWj0qLS5IcHZHY8HsQLVTOFxFGE= on linux"):
+        assert redact.text(line) == line
+
+
+def test_what_is_written_to_the_diagnostics_file_and_the_change_record_is_cleaned_first():
+    redact.remember("s3cret-admin-pass")
+    state.save("acme", {"name": "acme"})
+    state.diagnostic("install", "installer said: password s3cret-admin-pass and Authorization: Bearer abcdefgh12345678")
+    written = state.diagnostics_path().read_text()
+    assert "s3cret-admin-pass" not in written and "abcdefgh12345678" not in written
+    state.log_change("acme", {"action": "x", "note": "used s3cret-admin-pass", "api_key": "abc"})
+    assert "s3cret-admin-pass" not in json.dumps(state.read_changes("acme")) and state.read_changes("acme")[0]["api_key"] == "<hidden>"
+
+
+def test_a_preview_says_which_fields_it_hides():
+    assert redact.hidden_fields({"name": "smtp", "password": "x", "nested": [{"api_key": "y", "port": 25}]}) == [
+        "password", "nested[0].api_key"]

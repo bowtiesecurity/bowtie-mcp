@@ -12,12 +12,11 @@ import getpass
 import hmac
 import json
 import os
-import secrets
 import sys
 from collections.abc import Sequence
 from urllib.parse import urlsplit
 
-from bowtie_mcp import deploy, local_client, state, validate
+from bowtie_mcp import deploy, local_client, redact, state, validate
 from bowtie_mcp.connection import NoController
 from bowtie_mcp.controller import Controller, ControllerError
 from bowtie_mcp.server import app
@@ -71,17 +70,19 @@ def _serve(args) -> int | None:
         return None
     # These tools hold cloud and Controller credentials, so the HTTP forms
     # never run without sign-in.
+    # The token is the user's to make and to hand to their client. This
+    # process never prints one: its output can end up in a log.
     token = os.environ.get("BOWTIE_MCP_HTTP_TOKEN", "")
-    if token and len(token) < 32:
-        print("BOWTIE_MCP_HTTP_TOKEN must be at least 32 characters.", file=sys.stderr)
-        return 2
-    if not token:
-        token = secrets.token_urlsafe(32)
+    if len(token) < 32:
         print(
-            "No BOWTIE_MCP_HTTP_TOKEN was set, so one was made for this run. Give it to your MCP "
-            f"client as the header:\n  Authorization: Bearer {token}",
+            "The HTTP transports need a token. Make one and give the same value to your MCP client "
+            "as the header `Authorization: Bearer <token>`:\n"
+            "  export BOWTIE_MCP_HTTP_TOKEN=\"$(openssl rand -hex 32)\"\n"
+            "It must be at least 32 characters.",
             file=sys.stderr,
         )
+        return 2
+    redact.remember(token)
     import uvicorn
 
     uvicorn.run(http_app(args.transport, args.port, token), host="127.0.0.1", port=args.port, log_level="warning")

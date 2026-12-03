@@ -20,6 +20,8 @@ import stat
 import tempfile
 from pathlib import Path
 
+from . import redact
+
 NAME_RE = re.compile(r"^[a-z][a-z0-9-]{1,30}[a-z0-9]$")
 _SERVICE = "bowtie-mcp"
 _POSIX = os.name == "posix"
@@ -284,7 +286,8 @@ def log_change(name: str, entry: dict) -> None:
     """Append one applied change. The controller keeps no record of its own
     for policy edits, so this file is the trail."""
     path = _side_file(name, "changes.jsonl")
-    entry = {"at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), **entry}
+    # The record is for reading back later: nothing secret is written to it.
+    entry = redact.scrub({"at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), **entry})
     flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
     with _locked():
         fd = os.open(path, flags, 0o600)
@@ -344,4 +347,4 @@ def diagnostic(kind: str, text: str) -> None:
     stamp = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
     fd = os.open(diagnostics_path(), flags, 0o600)
     with os.fdopen(fd, "a", encoding="utf-8", errors="replace") as fh:
-        fh.write(f"--- {stamp} {kind}\n{(text or '')[-20000:]}\n")
+        fh.write(f"--- {stamp} {kind}\n{redact.text((text or '')[-20000:])}\n")

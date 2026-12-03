@@ -42,8 +42,12 @@ def private_home(tmp_path, monkeypatch):
 def _reset_client():
     """Reset the cached API clients between tests."""
     import bowtie_mcp.server as server_mod
+    from bowtie_mcp import redact
 
     server_mod._clients.clear()
+    # Credentials one test handled are not credentials in the next.
+    redact._raw.clear()
+    redact._forms.clear()
     yield
     server_mod._clients.clear()
 

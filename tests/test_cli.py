@@ -25,24 +25,31 @@ def test_http_modes_listen_on_this_computer_only_and_always_behind_a_token(monke
 
     started = {}
     monkeypatch.setattr(uvicorn, "run", lambda served, **kwargs: started.update(app=served, **kwargs))
-    monkeypatch.delenv("BOWTIE_MCP_HTTP_TOKEN", raising=False)
+    token = "t" * 40
+    monkeypatch.setenv("BOWTIE_MCP_HTTP_TOKEN", token)
 
     cli.main(["--transport", transport, "--port", "9001"])
 
     assert started["host"] == "127.0.0.1" and started["port"] == 9001
     assert isinstance(started["app"], cli.RequireToken)
-    # with no token configured, one is made for the run and shown to the person who started it
-    assert "Authorization: Bearer " in capsys.readouterr().err
+    # the token is the user's own; this process never prints it
+    shown = capsys.readouterr()
+    assert token not in shown.err and token not in shown.out
 
 
-def test_a_short_http_token_is_refused(monkeypatch):
+@pytest.mark.parametrize("token", [None, "", "short"])
+def test_http_modes_do_not_start_without_a_token_the_user_made(monkeypatch, capsys, token):
     import uvicorn
 
     from bowtie_mcp import __main__ as cli
 
     monkeypatch.setattr(uvicorn, "run", lambda *a, **k: pytest.fail("must not start"))
-    monkeypatch.setenv("BOWTIE_MCP_HTTP_TOKEN", "short")
+    if token is None:
+        monkeypatch.delenv("BOWTIE_MCP_HTTP_TOKEN", raising=False)
+    else:
+        monkeypatch.setenv("BOWTIE_MCP_HTTP_TOKEN", token)
     assert cli.main(["--transport", "sse"]) == 2
+    assert "openssl rand -hex 32" in capsys.readouterr().err  # says how to make one; makes none itself
 
 
 def test_requests_without_the_token_never_reach_the_server():
