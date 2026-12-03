@@ -44,13 +44,16 @@ def machine(tmp_path):
     """A machine on this computer that holds a certificate for bowtie.example.com."""
     cert, key = _certificate(tmp_path, "bowtie.example.com")
     seen = []
+    cookies = []
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             seen.append((self.headers.get("Host"), self.path))
+            cookies.append(self.headers.get("Cookie"))
             body = json.dumps({"ok": True}).encode()
             self.send_response(200)
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("Set-Cookie", "user=session-from-the-machine; Path=/; HttpOnly; Secure")
             self.end_headers()
             self.wfile.write(body)
 
@@ -64,7 +67,7 @@ def machine(tmp_path):
     server.socket = context.wrap_socket(server.socket, server_side=True)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     trust = ssl.create_default_context(cafile=str(cert))
-    yield {"port": server.server_address[1], "trust": trust, "seen": seen, "folder": tmp_path}
+    yield {"port": server.server_address[1], "trust": trust, "seen": seen, "cookies": cookies, "folder": tmp_path}
     server.shutdown()
 
 
@@ -74,6 +77,16 @@ def test_a_controller_being_set_up_is_reached_at_its_reserved_address_under_its_
     with httpx.Client(transport=transport) as http:
         assert http.get("https://bowtie.example.com/-net/api/v0/ok").json() == {"ok": True}
     assert machine["seen"] == [("bowtie.example.com", "/-net/api/v0/ok")]
+
+
+def test_a_session_started_on_a_pinned_connection_carries_on(machine):
+    # The sign-in cookie is filed under the Controller's name, so the next request sends it.
+    transport = net.PinnedTransport("bowtie.example.com", "127.0.0.1", port=machine["port"], verify=machine["trust"])
+    with httpx.Client(transport=transport) as http:
+        http.get("https://bowtie.example.com/-net/api/v0/user/login")
+        http.get("https://bowtie.example.com/-net/api/v0/policy")
+        assert http.cookies.jar and all(c.domain == "bowtie.example.com" for c in http.cookies.jar)
+    assert machine["cookies"] == [None, "user=session-from-the-machine"]
 
 
 def test_the_certificate_at_that_address_must_be_for_the_name(machine):

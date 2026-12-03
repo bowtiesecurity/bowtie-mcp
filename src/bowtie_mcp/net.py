@@ -86,10 +86,16 @@ class PinnedTransport(httpx.HTTPTransport):
         if request.url.scheme != "https" or request.url.host.lower() != self._host or request.url.port not in (None, 443):
             raise httpx.ConnectError("This connection only reaches the Controller being set up.", request=request)
         # The name is kept for the certificate check and the Host header; only
-        # the place the connection goes to is fixed.
-        request.extensions = {**request.extensions, "sni_hostname": self._host}
-        request.url = request.url.copy_with(host=self._ip, port=self._port)
-        return super().handle_request(request)
+        # the place the connection goes to is fixed. The caller's own request
+        # is left as it was, so cookies stay filed under the name.
+        pinned = httpx.Request(
+            request.method,
+            request.url.copy_with(host=self._ip, port=self._port),
+            headers=request.headers,
+            stream=request.stream,
+            extensions={**request.extensions, "sni_hostname": self._host},
+        )
+        return super().handle_request(pinned)
 
 
 def connect_to(ip: str, port: int = 443, timeout: float = 15) -> socket.socket:
