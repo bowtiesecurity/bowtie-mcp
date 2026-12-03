@@ -580,7 +580,8 @@ def config_text(hostname: str) -> str:
 # One fixed program per platform. Nothing is substituted into this text.
 # Exit codes: 64 a value was refused, 65 the copy does not match, 66 not
 # signed by Bowtie, 67 the client is already set up or its configuration
-# could not be checked, 70 the installer failed.
+# could not be checked, 70 the installer failed, 75 another install is
+# running on this computer.
 
 # The rule described above other_configuration, applied by the administrator
 # step. Uses $confdir, $confname and $host.
@@ -606,6 +607,28 @@ if [ -d "$confdir" ]; then
     [ "$ours" = 1 ] || { echo "This computer's Bowtie client is already set up, or has configuration that could not be checked. Nothing was changed." >&2; exit 67; }
   done
 fi
+"""
+
+# One install at a time on this computer. Two that overlapped could each
+# find no other Controller configured and then each write its own. The lock
+# is the system's own, on a file only administrators can reach: it is held
+# for the whole of the program below, from its first check to its last
+# putting-back, and the system lets go of it if that program dies. Run as
+# `sh -c LOCKED name BODY args...`; BODY is the fixed program below.
+_UNIX_LOCKED = r"""
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+umask 077
+body=$1; shift
+lock=/var/run/bowtie-mcp-install.lock
+if command -v flock >/dev/null 2>&1; then
+  exec flock -n -E 75 "$lock" /bin/sh -c "$body" bowtie-install "$@"
+elif command -v lockf >/dev/null 2>&1; then
+  exec lockf -k -s -t 0 "$lock" /bin/sh -c "$body" bowtie-install "$@"
+fi
+echo "This computer has neither flock nor lockf, so nothing was installed." >&2
+exit 64
 """
 
 _UNIX_HELPER = r"""
@@ -687,6 +710,12 @@ $src = Plain('@SRC@'); $want = Plain('@WANT@'); $hostName = Plain('@HOST@'); $co
 if ($hostName -cnotmatch '^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$') { exit 64 }
 if ($confName -cnotmatch '^[a-z][a-z0-9-]{1,30}[a-z0-9]\.conf$') { exit 64 }
 if ($want -cnotmatch '^[0-9a-f]{64}$') { exit 64 }
+# One install at a time on this computer: the check, the write and the
+# putting-back below must not interleave with another's. Windows lets go of
+# this if the process dies.
+$mutex = New-Object System.Threading.Mutex($false, 'Global\bowtie-mcp-install')
+try { $held = $mutex.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $held = $true }
+if (-not $held) { exit 75 }
 $sys = Join-Path $env:SystemRoot 'System32'
 $confDir = Join-Path $env:ProgramData 'Bowtie\configuration'
 $wantUrl = 'https://' + $hostName
@@ -775,7 +804,7 @@ def _windows_command(path: Path, sha: str, conf_name: str, hostname: str) -> lis
 
 def _unix_command(kind: str, path: Path, sha: str, conf_name: str, hostname: str) -> list[str]:
     return [
-        "/bin/sh", "-c", _UNIX_HELPER, "bowtie-install", kind, str(path), sha, conf_name, hostname,
+        "/bin/sh", "-c", _UNIX_LOCKED, "bowtie-install", _UNIX_HELPER, kind, str(path), sha, conf_name, hostname,
         MACOS_TEAM_ID, LINUX_KEY_FINGERPRINT.lower(), _release_key() if kind == "rpm" else "",
     ]
 
@@ -826,6 +855,11 @@ def _run_elevated(command: list[str]) -> tuple[bool, str]:
         raise ClientError(f"The installer could not be started: {validate.display(exc, 200)}") from None
     if done.returncode == 67:
         raise _SetUpElsewhere("This computer's client is already set up.")
+    if done.returncode == 75:
+        raise ClientError(
+            "Another install of the Bowtie client is running on this computer. Nothing was "
+            "changed; try again when it has finished."
+        )
     if done.returncode != 0:
         state.diagnostic("install", (done.stdout or "") + (done.stderr or ""))
         reasons = {

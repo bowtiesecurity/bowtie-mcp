@@ -11,6 +11,7 @@ import shutil
 import socket
 import subprocess
 import threading
+import time
 
 import httpx
 import pytest
@@ -402,6 +403,62 @@ def test_the_fixed_program_accepts_its_own_controller_and_goes_on_to_check_the_f
     assert done.returncode not in (0, 64, 67)  # past the configuration check; the missing file stops it next
 
 
+# -- one install at a time ---------------------------------------------------------------------
+
+
+def _locked(tmp_path, body, *args):
+    """The administrator step's lock, on a lock file of our own."""
+    program = local_client._UNIX_LOCKED.replace("lock=/var/run/bowtie-mcp-install.lock", f"lock={tmp_path / 'install.lock'}")
+    assert program != local_client._UNIX_LOCKED
+    return ["/bin/sh", "-c", program, "bowtie-install", body, *args]
+
+
+def test_two_installs_on_one_computer_do_not_overlap(tmp_path):
+    started, finish = tmp_path / "started", tmp_path / "finish"
+    # One install is inside its administrator step: past its checks, not yet done.
+    first = subprocess.Popen(_locked(tmp_path, 'touch "$1"; while [ ! -e "$2" ]; do sleep 0.1; done', str(started), str(finish)))
+    try:
+        for _ in range(100):
+            if started.exists():
+                break
+            time.sleep(0.05)
+        assert started.exists()
+        # Another, for another Controller, starts meanwhile. It is the real program, and it does not get as far as its first check.
+        (tmp_path / "etc").mkdir()
+        helper = local_client._UNIX_HELPER.replace("confdir=/etc/bowtie/configuration", f"confdir={tmp_path / 'etc'}")
+        second = _locked(tmp_path, helper, "pkg", "/nonexistent", "0" * 64, "other.conf", "other.example.org", "T", FPR, "")
+        assert subprocess.run(second, capture_output=True, text=True).returncode == 75
+        assert list((tmp_path / "etc").iterdir()) == []
+    finally:
+        finish.touch()
+        first.wait(timeout=10)
+    # With the first one finished the lock is free: the program runs, and stops where it should, at the missing file.
+    done = subprocess.run(second, capture_output=True, text=True)
+    assert done.returncode not in (0, 64, 67, 75) and "No such file" in done.stderr
+
+
+def test_the_lock_passes_the_programs_own_answer_through(tmp_path):
+    assert subprocess.run(_locked(tmp_path, "exit 67")).returncode == 67
+    assert subprocess.run(_locked(tmp_path, 'test "$1" = pkg && test "$2" = "a b"', "pkg", "a b")).returncode == 0
+
+
+def test_an_install_that_meets_another_one_says_so(monkeypatch):
+    monkeypatch.setattr(local_client.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(local_client.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(local_client.subprocess, "run",
+                        lambda command, **kwargs: subprocess.CompletedProcess(command, 75, "", ""))
+    with pytest.raises(local_client.ClientError, match="Another install of the Bowtie client is running"):
+        local_client._run_elevated(["/bin/sh", "-c", "x"])
+
+
+def test_every_install_goes_through_the_lock():
+    command = local_client._unix_command("deb", local_client.Path("/x/b.deb"), "0" * 64, "acme.conf", "bowtie.example.com")
+    assert command[:5] == ["/bin/sh", "-c", local_client._UNIX_LOCKED, "bowtie-install", local_client._UNIX_HELPER]
+    assert "/var/run/bowtie-mcp-install.lock" in local_client._UNIX_LOCKED
+    windows = local_client._WINDOWS_HELPER
+    assert windows.index("Global\\bowtie-mcp-install") < windows.index("$confDir = ") and "exit 75" in windows
+
+
 def test_only_an_rpm_install_carries_the_release_key_to_the_administrator_step():
     command = local_client._unix_command("rpm", local_client.Path("/x/bowtie.rpm"), "0" * 64, "acme.conf", "bowtie.example.com")
     assert command[-2] == FPR and "BEGIN PGP PUBLIC KEY BLOCK" in command[-1]
@@ -420,13 +477,15 @@ def test_the_administrator_step_is_one_fixed_program_with_values_passed_as_data(
     assert result["installed"] is True and result["publisher"].startswith("signed with Bowtie")
     assert result["computer"] == local_client.this_computer() and "installer_output" not in result
     (command,) = mac
-    assert command[:4] == ["/bin/sh", "-c", local_client._UNIX_HELPER, "bowtie-install"]
-    kind, path, sha, conf, host, team, fingerprint, key = command[4:]
+    # the lock, then the fixed program it runs, then the values
+    assert command[:5] == ["/bin/sh", "-c", local_client._UNIX_LOCKED, "bowtie-install", local_client._UNIX_HELPER]
+    kind, path, sha, conf, host, team, fingerprint, key = command[5:]
     assert (kind, sha, conf, host, team) == ("pkg", downloads["sha"], "acme.conf", "bowtie.example.com", local_client.MACOS_TEAM_ID)
     assert fingerprint == local_client.LINUX_KEY_FINGERPRINT.lower() and key == ""  # the key only travels with an RPM
     assert path.endswith("/installs/acme/Bowtie.pkg")
     # nothing about this install is written into the program text, and no script file is left on disk
-    assert "bowtie.example.com" not in local_client._UNIX_HELPER and "acme" not in local_client._UNIX_HELPER
+    for program in (local_client._UNIX_HELPER, local_client._UNIX_LOCKED):
+        assert "bowtie.example.com" not in program and "acme" not in program
     assert not list((state.home() / "installs" / "acme").iterdir())
 
 
