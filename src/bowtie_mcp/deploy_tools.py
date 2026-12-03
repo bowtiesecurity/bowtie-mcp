@@ -42,8 +42,11 @@ def plan_deployment(
     dashes). `admin_email` becomes the first admin.
 
     Naming, pick one. Default: `hostname`, the DNS name the controller will
-    answer on, in a domain the user controls; nothing about the deployment
-    is registered with Bowtie. Only if the user has no domain to use, or
+    answer on, in a domain the user controls. On AWS the controller is set
+    up through its setup wizard, which checks the name with Bowtie's setup
+    service (its hostname, public IP and organization name) and is given a
+    sync key so that Controllers can be added to it later; on Google Cloud
+    it starts unattended and nothing is registered. Only if the user has no domain to use, or
     asks for the quickest start: `bowtie_direct=true` with `org_name`, and
     Bowtie assigns a name like bt0.<org>-1234.bowtie.direct. That option
     sends the hostname, public IP and organization name to Bowtie, so say so

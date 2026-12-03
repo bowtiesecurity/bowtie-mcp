@@ -37,9 +37,9 @@ def unattended(hostname: str, admin_email: str, password_hash: str) -> str:
     """Skip the setup wizard, set the endpoint name and seed the first admin.
 
     Only the password hash leaves this machine; it is readable from the
-    instance's own metadata, like any user data. No sync key is given: a
-    Controller holding one serves the organization's whole database to
-    anyone who presents it, so it never goes in start-up data.
+    instance's own metadata, like any user data. No sync key is given:
+    whoever holds one can act as one of the cluster's Controllers, so it
+    never goes in start-up data.
     """
     doc = {
         "fqdn": hostname,

@@ -158,6 +158,12 @@ def name_organization(ctl: Controller, org_name: str | None, domain: str) -> str
     return "set " + " and ".join(f"{key} to {value}" for key, value in sorted(change.items()))
 
 
+def device_pool(cidr: str) -> str | None:
+    """A private range for device addresses that does not overlap the Controller's network."""
+    network = ipaddress.ip_network(cidr, strict=False)
+    return next((p for p in DEVICE_POOLS if not ipaddress.ip_network(p).overlaps(network)), None)
+
+
 def add_device_addresses(ctl: Controller, deployment: str, hostname: str, cidr: str) -> str:
     """Give devices private IPv4 addresses, as the setup wizard does. Without
     this a device has only an IPv6 address inside Bowtie and cannot reach
@@ -167,8 +173,7 @@ def add_device_addresses(ctl: Controller, deployment: str, hostname: str, cidr: 
     site = _site_of_controller(ctl.get("/organization") or {}, hostname)
     if not site:
         return "skipped: could not tell which site this controller belongs to"
-    network = ipaddress.ip_network(cidr, strict=False)
-    pool = next((p for p in DEVICE_POOLS if not ipaddress.ip_network(p).overlaps(network)), None)
+    pool = device_pool(cidr)
     if not pool:
         return "skipped: no free private range found for device addresses"
     ctl.post(
@@ -324,11 +329,14 @@ def run(ctl: Controller, dep: dict) -> dict:
         done["telemetry"] = "left on"
     done["controller_approval"] = require_controller_approval(ctl)
     cidr = (dep.get("network") or {}).get("cidr")
+    if cidr:
+        # The setup wizard makes a device range itself, unless the one it was
+        # given was refused; an unattended boot makes none.
+        done["device_addresses"] = add_device_addresses(ctl, dep["name"], dep["hostname"], cidr)
     if not made_by_wizard(dep) and cidr:
         # The setup wizard creates these itself; an unattended boot does not.
         domain = dep["hostname"].split(".", 1)[1]
         done["organization"] = name_organization(ctl, dep.get("org_name"), domain)
-        done["device_addresses"] = add_device_addresses(ctl, dep["name"], dep["hostname"], cidr)
         done["dns"] = add_default_dns(ctl, dep["name"], dep["hostname"], domain)
     if dep.get("starter_access") and cidr:
         done["routing"] = add_site_range(ctl, dep["name"], dep["hostname"], cidr)

@@ -157,7 +157,7 @@ These prompts come from your MCP client. The server cannot see whether a person 
 
 ## Naming a new controller
 
-- **Your own domain (default).** If the hostname is in a Route 53 or Cloud DNS zone in the same account, the record is created for you. Otherwise you add one A record and the deployment carries on when it resolves. On AWS the controller is set up through its own setup wizard, like the bowtie.direct option below: the wizard checks the name with Bowtie's setup service, and the controller is given a sync key so that Controllers can be added to it later. On Google Cloud it starts unattended, without a sync key.
+- **Your own domain (default).** If the hostname is in a Route 53 or Cloud DNS zone in the same account, the record is created for you. Otherwise you add one A record and the deployment carries on when it resolves. On AWS the controller is set up through its own setup wizard, like the bowtie.direct option below: the wizard checks the name with Bowtie's setup service, and the controller is given a sync key so that Controllers can be added to it later. While setup runs, a few minutes, anyone who can read the instance's console output in your cloud account and can reach it could use its one-time setup key too; these tools check the setup holds only what they gave it before finishing, and stop if not. On Google Cloud it starts unattended, without a sync key.
 - **bowtie.direct (opt-in).** No DNS work; Bowtie assigns `bt0.<org>-NNNN.bowtie.direct`. This sends the hostname, public IP and organization name to Bowtie, and the controller asks api.ipify.org for its own address. The plan says so before anything is created. The first setup steps go only over a connection pinned to the certificate the controller prints on its own console; if the controller does not offer it, setup stops and you are asked to use your own domain. Bowtie's DNS keeps the name after the deployment is removed, so removal asks you to accept that first.
 
 An existing DNS record is never replaced. If the hostname already has an A record pointing somewhere else, the deployment stops and tells you.
@@ -178,7 +178,7 @@ The plan reads the cluster first. The new Controller runs the release the cluste
 
 During setup the new Controller checks its name with Bowtie's setup service, which sees its hostname and public address, and asks api.ipify.org for its address, as any Controller joined from the web console does. While it waits, the cluster shows a temporary site named "Joining: <hostname>", which the new Controller removes once it has joined.
 
-The sync key never goes in start-up data: a Controller that holds it serves the organization's whole database to anyone who presents it, and start-up data can be read by anyone who can read the instance's settings. On Google Cloud the image's setup wizard did not offer its temporary certificate in tests, so no key can be handed over safely there: deployments on Google Cloud get no sync key, and nothing is added on Google Cloud.
+The sync key never goes in start-up data: whoever holds it can act as one of the cluster's Controllers, and start-up data can be read by anyone who can read the instance's settings. On Google Cloud the image's setup wizard did not offer its temporary certificate in tests, so no key can be handed over safely there: deployments on Google Cloud get no sync key, and nothing is added on Google Cloud.
 
 ## What Bowtie receives
 
@@ -213,7 +213,7 @@ This listens on `127.0.0.1:8080` and serves Streamable HTTP at `http://127.0.0.1
 - One client install runs at a time on a computer. A second one started meanwhile changes nothing and says so.
 - On Windows, state is kept only inside your own user folder.
 - The tool list is long (70). Clients that load every tool up front may need some switched off.
-- A Controller can be added only on AWS or Google Cloud, with a hostname in your own domain. It has to reach the Controller it joins through over HTTPS, with a certificate it trusts. Joining copies the organization's data to it, which for a large organization takes a while.
+- A Controller can be added only on AWS, with a hostname in your own domain. It has to reach the Controller it joins through over HTTPS, with a certificate it trusts. Joining copies the organization's data to it, which for a large organization takes a while.
 - An attached cluster is reached through the one Controller named in `bowtie-mcp connect`. While that Controller is down these tools cannot manage the cluster; attach it again under another Controller's name.
 
 ## Diagnostics
@@ -227,14 +227,15 @@ Raw output never goes back to the model. Installer messages are kept in `~/.bowt
 To install exactly what a release was tested as, use its lock file. It names this package and every dependency by hash. The release workflow builds it, installs from it and starts the server before anything is published, attaches it to the GitHub release, and signs a record that it and the published files came from that workflow run:
 
 ```bash
-gh release download v0.3.0 --repo bowtiesecurity/bowtie-mcp --pattern 'bowtie-mcp-0.3.0.lock'
+gh release download v0.3.0 --repo bowtiesecurity/bowtie-mcp --pattern 'bowtie-mcp-0.3.0.lock' &&
 gh attestation verify bowtie-mcp-0.3.0.lock --repo bowtiesecurity/bowtie-mcp \
-  --signer-workflow bowtiesecurity/bowtie-mcp/.github/workflows/publish.yml
-python -m venv ~/.bowtie-mcp-venv
+  --signer-workflow bowtiesecurity/bowtie-mcp/.github/workflows/publish.yml \
+  --source-ref refs/tags/v0.3.0 &&
+python -m venv ~/.bowtie-mcp-venv &&
 ~/.bowtie-mcp-venv/bin/pip install --require-hashes --only-binary :all: -r bowtie-mcp-0.3.0.lock
 ```
 
-Then give your MCP client `~/.bowtie-mcp-venv/bin/bowtie-mcp` as the command. pip refuses any file, this package's included, whose hash is not the one in the lock file. Releases reach PyPI through Trusted Publishing from the same workflow, so no long-lived PyPI token is involved.
+Each step runs only if the one before it succeeded, so nothing is installed unless the lock file was made by this repository's release workflow for the v0.3.0 tag. Then give your MCP client `~/.bowtie-mcp-venv/bin/bowtie-mcp` as the command. pip refuses any file, this package's included, whose hash is not the one in the lock file. Releases reach PyPI through Trusted Publishing from the same workflow, so no long-lived PyPI token is involved.
 
 ## Development
 

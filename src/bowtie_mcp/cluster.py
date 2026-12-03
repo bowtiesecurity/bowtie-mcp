@@ -4,9 +4,9 @@ A cluster is any deployment these tools can sign in to whose Controllers
 share a sync key: one they set up through its wizard, which they gave the
 key, or one attached with `bowtie-mcp connect`, whose key the person typed
 in with `bowtie-mcp sync-key` in their own terminal. No API returns the key.
-A Controller that holds it serves the organization's whole database to
-anyone who presents it, so it is sent only to a Controller itself over its
-trusted name (see wizard.py), never in start-up data.
+Whoever holds it can act as one of the cluster's Controllers, so it is sent
+only to a Controller itself over its trusted name (see wizard.py), never in
+start-up data.
 
 Which site and release a new Controller gets is worked out here from the
 cluster's own answers. Nothing here touches a Controller these tools did not
@@ -62,22 +62,50 @@ def version(listed: list[dict]) -> str:
     return seen.pop()
 
 
-def entrypoint(listed: list[dict], site_id: str | None) -> str:
-    """https://host of a joined Controller for the new one to join through:
-    one in the same site when there is one, otherwise any."""
-    usable = [c for c in listed if _joined(c) and _host_of(c.get("https_endpoint"))]
-    usable.sort(key=lambda c: (str(c.get("site_id")) != str(site_id), _host_of(c.get("https_endpoint"))))
-    if not usable:
-        raise ClusterError("The cluster lists no joined Controller with an HTTPS address to join through.")
-    return f"https://{validate.hostname(_host_of(usable[0].get('https_endpoint')))}"
+def entrypoint(listed: list[dict], attached_host: str) -> str:
+    """https://host the new Controller joins through: the Controller these
+    tools reach the cluster through (the one the user named, or the one they
+    deployed), not one picked from the cluster's own list. It must be one of
+    the cluster's joined Controllers."""
+    host = validate.hostname(attached_host)
+    if not any(_joined(c) and _host_of(c.get("https_endpoint")) == host for c in listed):
+        raise ClusterError(
+            f"{host}, the Controller these tools reach the cluster through, is not one of its joined Controllers, "
+            "so no Controller is added through it."
+        )
+    return f"https://{host}"
+
+
+def _ask(origin: str, path: str, headers: dict | None = None) -> httpx.Response:
+    """One bounded request to a Controller's name: certificate checked, no
+    redirect followed, a small answer read within a fixed time."""
+    http = httpx.Client(timeout=10, trust_env=False, follow_redirects=False, headers={**net.HEADERS, **(headers or {})})
+
+    def ask() -> httpx.Response:
+        with http.stream("GET", f"{origin}{path}") as resp:
+            return net.bounded(resp, limit=64 * 1024, seconds=15)
+
+    try:
+        return net.within(20, ask, http.close)
+    finally:
+        http.close()
 
 
 def reachable(origin: str) -> bool:
     """Whether a Controller answers at `origin` with a certificate this
     computer trusts. The new Controller makes the same check when it joins."""
     try:
-        with httpx.Client(timeout=10, trust_env=False, headers=dict(net.HEADERS)) as http:
-            return http.get(f"{origin}/-net/api/v0/ok").status_code == 200
+        return _ask(origin, "/-net/api/v0/ok").status_code == 200
+    except httpx.HTTPError:
+        return False
+
+
+def redirects_join(origin: str) -> bool:
+    """Whether `origin` answers the path a joining Controller sends the sync
+    key to with a redirect. The Controller's setup follows redirects and keeps
+    the key header, so a key must never be sent towards such a peer."""
+    try:
+        return 300 <= _ask(origin, "/-net/api/v0/device/controller_checkin").status_code < 400
     except httpx.HTTPError:
         return False
 
@@ -86,10 +114,8 @@ def check_sync_key(hostname: str, key: str) -> str:
     """Ask one of the cluster's Controllers whether `key` is its sync key,
     without signing in: "right", "wrong" or "unknown". It is sent only to the
     Controller's own name, over HTTPS with the certificate checked."""
-    url = f"https://{validate.hostname(hostname)}/-net/api/v0/loki_federation/ready"
     try:
-        with httpx.Client(timeout=15, trust_env=False, follow_redirects=False) as http:
-            resp = http.get(url, headers={**net.HEADERS, "X-BT-Sync": key})
+        resp = _ask(f"https://{validate.hostname(hostname)}", "/-net/api/v0/loki_federation/ready", {"X-BT-Sync": key})
     except httpx.HTTPError:
         return "unknown"
     if resp.status_code == 401:
@@ -187,6 +213,17 @@ def approve(ctl: Controller, identity: dict) -> str:
     return "approved into the cluster"
 
 
+def refuse(ctl: Controller, identity: dict) -> None:
+    """Take back the new Controller's admission when its setup cannot be
+    trusted: its device is rejected if it was let in. A waiting one is left
+    waiting, for an admin to decide."""
+    device_id = validate.object_id(identity.get("device_id"), "device id")
+    device = _device(ctl, device_id)
+    # Whatever key it carries now: under these ids, it is the Controller these tools started.
+    if str(device.get("controller_id")) == str(identity.get("controller_id")) and _state(device.get("state")) == "accepted":
+        ctl.post("/device/state", {"devices": [{"id": device_id, "state": "rejected"}]})
+
+
 def joined(ctl: Controller, controller_id: str, site_id: str) -> bool:
     """Whether the Controller has joined, in the site it was started for.
     Until it restarts as a member its record shows no site."""
@@ -204,10 +241,11 @@ def joined(ctl: Controller, controller_id: str, site_id: str) -> bool:
     return False
 
 
-def remove(ctl: Controller, controller_id: str, device_id: str) -> list[str]:
+def remove(ctl: Controller, controller_id: str, device_id: str, public_key: str | None = None) -> list[str]:
     """Take a Controller these tools added out of the cluster's records, as
     the web console does: its device is rejected and deleted, then the
-    Controller record. Only the ids recorded when it was approved are used."""
+    Controller record. Only the ids it reported about itself are used, and a
+    device carrying another tunnel key than the one it reported is left alone."""
     controller_id = validate.object_id(controller_id, "controller id")
     device_id = validate.object_id(device_id, "device id")
     done = []
@@ -221,6 +259,8 @@ def remove(ctl: Controller, controller_id: str, device_id: str) -> list[str]:
     if device:
         if str(device.get("controller_id")) != controller_id:
             raise ClusterError("That device record no longer belongs to the Controller; it was left alone.")
+        if public_key and str(device.get("public_key") or "") != public_key:
+            raise ClusterError("That device record carries another tunnel key than the Controller reported; it was left alone.")
         if _state(device.get("state")) != "rejected":
             ctl.post("/device/state", {"devices": [{"id": device_id, "state": "rejected"}]})
         ctl.delete(f"/device/{device_id}")

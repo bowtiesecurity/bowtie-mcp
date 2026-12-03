@@ -148,6 +148,8 @@ class FakeJoinSetup:
 
     def state(self):
         self.world["log"].append("state")
+        for meddle in self.world.get("meddle", []):  # someone else using the setup key meanwhile
+            meddle(self.world["state"])
         return self._view()
 
     def exchange(self, messages, done, seconds=20):
@@ -206,6 +208,8 @@ def k2(monkeypatch):
     monkeypatch.setattr(deploy, "_cluster_controller",
                         lambda name: Controller("bt0.example.com", None, None, fake.transport, api_key=("id", "secret-0123456789")))
     monkeypatch.setattr(cluster, "reachable", lambda origin: True)
+    fake.redirects = False
+    monkeypatch.setattr(cluster, "redirects_join", lambda origin: fake.redirects)
     answers = {"yes": True}
     monkeypatch.setattr(deploy, "_answers", lambda hostname, ip: answers["yes"])
     fake.answers = answers
@@ -344,7 +348,7 @@ def test_a_deployment_made_without_a_key_takes_no_controller_and_says_why(k2):
                         "admin_email": "admin@example.com"})
     with pytest.raises(deploy.DeployError, match="deployed without a sync key") as err:
         deploy.plan_join("west-2", "acme", "aws", "bt2.example.com", region="us-west-2", site="US West")
-    assert "whole database" in str(err.value) and not state.exists("west-2")
+    assert "act as one of the cluster's Controllers" in str(err.value) and not state.exists("west-2")
 
 
 def test_a_deployment_these_tools_made_with_a_key_takes_another_controller(k2, monkeypatch):
@@ -688,3 +692,74 @@ def test_a_sync_key_that_cannot_be_right_is_not_stored(typed, capsys, key, verdi
     typed.update(key=key, verdict=verdict)
     assert cli.main(["sync-key", "k2-prod"]) == 1
     assert message in capsys.readouterr().err and not state.get_secret("k2-prod", "sync_key")
+
+
+# -- someone else using the new Controller's setup, and a cluster that changed ------------------------
+
+
+def test_a_join_request_to_another_peer_stops_approval_and_says_to_change_the_key(k2):
+    _plan()
+    _apply()
+    _until("joining")
+    k2.world["meddle"] = [lambda st: st["join"].setdefault("https://elsewhere.example/", {"type": "initial"})]
+    status = deploy.status("west-2")
+    assert "Controllers it asked to join" in status["problem"] and "change it" in status["problem"]
+    assert _writes(k2) == [] and k2.devices[NEW_DEVICE]["state"] == "pending"
+
+
+def test_a_change_after_approval_rejects_it_again_and_it_does_not_join(k2):
+    k2.config["allow_controller_approval_with_psk_only"] = True  # approved at its first request
+    _plan()
+    _apply()
+    _until("joining")
+    k2.world["meddle"] = [lambda st: st.update(owners={"someone@else.example": {}})]
+    status = deploy.status("west-2")
+    assert "first admin accounts" in status["problem"]
+    assert k2.devices[NEW_DEVICE]["state"] == "rejected"
+    assert not any(e[0] == "commit" for e in k2.world["log"] if isinstance(e, tuple))
+
+
+def test_a_peer_that_redirects_is_refused_at_planning(k2):
+    k2.redirects = True
+    with pytest.raises(deploy.DeployError, match="redirect"):
+        _plan()
+    assert not state.exists("west-2")
+
+
+@pytest.mark.parametrize("change, said", [
+    (lambda f: setattr(f, "redirects", True), "redirect"),
+    (lambda f: [c.update(current_version="26.12.001") for c in f.controllers.values()], "its release"),
+    (lambda f: f.controllers[FIRST].update(sync_state="Unaccepted"), "not one of its joined Controllers"),
+])
+def test_the_key_is_not_sent_if_the_cluster_changed_since_the_plan(k2, change, said):
+    _plan()
+    _apply()
+    change(k2)
+    status = _until("joining")
+    assert status["phase"] == "join_ask" and said in status["problem"] and "sync key was not sent" in status["problem"]
+    assert _sent(k2, "on_name") == []
+
+
+def test_a_new_site_that_was_removed_since_the_plan_gets_no_key(k2):
+    _plan(site=None, site_name="EU Central")
+    site_id = state.load("west-2")["joins"]["site"]["id"]
+    _apply()
+    del k2.sites[site_id]
+    status = _until("joining")
+    assert "site 'EU Central' is gone" in status["problem"] and _sent(k2, "on_name") == []
+
+
+def test_it_joins_through_the_controller_these_tools_reach_the_cluster_through(k2):
+    k2.controllers[FIRST]["sync_state"] = "Unaccepted"
+    with pytest.raises(deploy.DeployError, match="bt0.example.com, the Controller these tools reach"):
+        _plan(site="US East")  # not taken from the cluster's list, even where another would do
+
+
+def test_a_device_that_now_carries_another_key_is_left_alone_at_removal(k2):
+    _plan()
+    _apply()
+    _until("ready")
+    k2.devices[NEW_DEVICE]["public_key"] = OTHER_KEY
+    k2.devices[NEW_DEVICE]["state"] = "pending"
+    result = deploy.destroy("west-2", "west-2")
+    assert "another tunnel key" in result["still_there"] and NEW_DEVICE in k2.devices and NEW in k2.controllers
