@@ -153,7 +153,10 @@ async def _checks(conn, record: dict, client) -> None:
             raise policy.PolicyError("That proposal carries a condition these tools do not know. Nothing was changed.")
         found = await client.get_device(validate.object_id(check.get("id"), "device id"))
         device = found.get("device", found) if isinstance(found, dict) else {}
-        mine = await anyio.to_thread.run_sync(local_client.local_pending_device, str(check.get("hostname")))
+        try:
+            mine = await anyio.to_thread.run_sync(local_client.local_pending_device, str(check.get("hostname")))
+        except local_client.ClientError:
+            mine = None  # an answer that cannot be tied to the Bowtie service is no answer
         if (
             not isinstance(device, dict)
             or device.get("public_key") != check.get("public_key")

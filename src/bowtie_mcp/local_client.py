@@ -19,6 +19,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import hashlib
+import http.client
 import json
 import os
 import platform
@@ -36,7 +37,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from . import state, validate
+from . import net, state, validate
 from .controller import Controller
 
 DOWNLOADS = "https://api.bowtie.works/api/v1/package"
@@ -47,8 +48,8 @@ MAX_PACKAGE_BYTES = 300 * 1024 * 1024
 MAX_ANSWER_BYTES = 1024 * 1024
 DOWNLOAD_SECONDS = 15 * 60
 ANSWER_SECONDS = 60
-# The longest silence tolerated on a connection, which is also how far past
-# one of the limits above a stalled read can run.
+# The longest silence tolerated on a connection. Reading stops this long
+# before a limit above, so a read that then stalls still ends inside it.
 READ_SECONDS = 30
 
 # Who signs Bowtie's installers. A package signed by anyone else is refused.
@@ -61,7 +62,10 @@ LINUX_KEY_FINGERPRINT = "0E2427FFFF26F303A7B9C9C83748D6633E2FAB3A"
 
 _KEY_RE = re.compile(r"[A-Za-z0-9+/]{43}=")
 # The Bowtie client's own status interface. It listens on this computer only.
-LOCAL_STATUS = "http://127.0.0.1:17133/organizations/states"
+STATUS_PORT = 17133
+STATUS_PATH = "/organizations/states"
+MAX_STATUS_BYTES = 1024 * 1024
+STATUS_SECONDS = 20
 
 # Operating system tools are run from the system's own folders, never found
 # through PATH.
@@ -161,9 +165,13 @@ def _response(http: httpx.Client, url: str, params: dict | None, deadline: float
             raise ClientError(
                 "The download service pointed somewhere that is not Bowtie's, so nothing was downloaded."
             )
-        if time.monotonic() > deadline:
-            raise ClientError("The download service took too long to answer.")
-        resp = http.send(http.build_request("GET", url, params=params), stream=True)
+        # Sending the request and waiting for the answer to begin has one
+        # limit for the whole of it, however slowly the answer starts.
+        request = http.build_request("GET", url, params=params)
+        try:
+            resp = net.within(deadline - time.monotonic(), lambda: http.send(request, stream=True), http.close)
+        except net.ResponseRefused:
+            raise ClientError("The download service took too long to answer.") from None
         try:
             if resp.status_code in (301, 302, 303, 307, 308):
                 location = resp.headers.get("location")
@@ -188,7 +196,7 @@ def _chunks(resp: httpx.Response, limit: int, deadline: float, too_big: str):
         size += len(chunk)
         if size > limit:
             raise ClientError(too_big)
-        if time.monotonic() > deadline:
+        if time.monotonic() > deadline - READ_SECONDS:
             raise ClientError("The download took too long and was stopped.")
         yield chunk
 
@@ -469,10 +477,62 @@ def config_dir() -> Path:
     return Path("/etc/bowtie/configuration")
 
 
-def existing_controllers() -> dict[str, list[str]] | None:
-    """The Controllers this computer's client is already set up for, by
-    configuration file. None when that cannot be read from here; the
-    administrator step, which can read it, then makes the same check."""
+# What may already be in the client's configuration folder.
+#
+# The client reads every file there whose name ends in .toml or .conf and
+# does not begin with a dot. A file ending in .bowtie-saved is its copy of
+# another file: it reads the original when there is one and the copy when
+# there is not. Each file that sets `entrypoint` is one organization, and a
+# client belongs to one, so a second such file breaks it.
+#
+# So, of the files the client would read: the one these tools write must be
+# exactly what they write, and no other may name a Controller. "Names no
+# Controller" is decided without interpreting the file: the word entrypoint
+# appears nowhere in it, and neither does a backslash, which could spell it.
+# The administrator step applies this same rule with the system's own tools,
+# so the answer does not depend on who was able to read the folder.
+_BLANK_OR_COMMENT = re.compile(r"\s*(#.*)?", re.ASCII)
+_ENTRYPOINT_LINE = re.compile(r'entrypoint\s*=\s*\[\s*"(https://[a-z0-9.-]+)/?"\s*,?\s*\]\s*', re.ASCII)
+_SAVED = ".bowtie-saved"
+
+
+def written_for(text: str, hostname: str) -> bool:
+    """True when `text` is a client configuration these tools would write for
+    this Controller: nothing but one entrypoint line that names it."""
+    lines = [line for line in text.split("\n") if not _BLANK_OR_COMMENT.fullmatch(line)]
+    if len(lines) != 1:
+        return False
+    found = _ENTRYPOINT_LINE.fullmatch(lines[0])
+    return bool(found) and found.group(1) == f"https://{hostname}"
+
+
+def names_no_controller(data: bytes) -> bool:
+    return b"entrypoint" not in data.lower() and b"\\" not in data
+
+
+def _named_in(data: bytes) -> list[str]:
+    """The Controllers a configuration names, for telling the person; never
+    used to decide anything."""
+    try:
+        entry = {key.lower(): value for key, value in tomllib.loads(data.decode("utf-8")).items()}.get("entrypoint", [])
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError):
+        return ["(not understood)"]
+    urls = []
+    for value in entry if isinstance(entry, list) else [entry]:
+        try:
+            urls.append(validate.origin(value))
+        except validate.Invalid:
+            urls.append(validate.display(value, 80))
+    return urls
+
+
+def other_configuration(conf_name: str, hostname: str) -> dict[str, list[str]] | None:
+    """Client configuration already on this computer that stands in the way:
+    each file the client would read that names a Controller, or might, other
+    than `conf_name` as these tools write it for `hostname`. With the
+    Controllers each names, where that can be read. Empty when there is none.
+    None when the folder cannot be read from here; the administrator step,
+    which can read it, applies the same rule."""
     folder = config_dir()
     try:
         names = sorted(os.listdir(folder))
@@ -482,21 +542,32 @@ def existing_controllers() -> dict[str, list[str]] | None:
         return None
     found: dict[str, list[str]] = {}
     for name in names:
-        if not name.endswith(".conf"):
+        if name.startswith("."):
+            continue
+        read = name
+        if name.endswith(_SAVED):
+            original = name[: -len(_SAVED)]
+            if os.path.lexists(folder / original):
+                read = original
+        elif not name.endswith((".toml", ".conf")):
+            continue
+        path, shown = folder / read, validate.display(read, 80)
+        if path.is_symlink() or not path.is_file():
+            found[shown] = ["(not a plain file)"]
             continue
         try:
-            entry = tomllib.loads((folder / name).read_text()).get("entrypoint", [])
+            data = path.read_bytes()
         except OSError:
             return None
-        except (tomllib.TOMLDecodeError, UnicodeDecodeError):
-            entry = ["(not understood)"]
-        urls = []
-        for value in entry if isinstance(entry, list) else [entry]:
+        if read in (conf_name, conf_name + _SAVED):
             try:
-                urls.append(validate.origin(value))
-            except validate.Invalid:
-                urls.append(validate.display(value, 80))
-        found[validate.display(name, 80)] = urls
+                ours = written_for(data.decode("utf-8"), hostname)
+            except UnicodeDecodeError:
+                ours = False
+        else:
+            ours = names_no_controller(data)
+        if not ours:
+            found[shown] = _named_in(data)
     return found
 
 
@@ -508,7 +579,35 @@ def config_text(hostname: str) -> str:
 
 # One fixed program per platform. Nothing is substituted into this text.
 # Exit codes: 64 a value was refused, 65 the copy does not match, 66 not
-# signed by Bowtie, 67 set up for another Controller, 70 the installer failed.
+# signed by Bowtie, 67 the client is already set up or its configuration
+# could not be checked, 70 the installer failed.
+
+# The rule described above other_configuration, applied by the administrator
+# step. Uses $confdir, $confname and $host.
+_UNIX_CONF_CHECK = r"""
+if [ -d "$confdir" ]; then
+  for f in "$confdir"/*.toml "$confdir"/*.conf "$confdir"/*.bowtie-saved; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    case "$f" in *.bowtie-saved)
+      orig=${f%.bowtie-saved}
+      if [ -e "$orig" ] || [ -L "$orig" ]; then f=$orig; fi ;;
+    esac
+    name=${f##*/}
+    ours=0
+    if [ -f "$f" ] && [ ! -L "$f" ]; then
+      if [ "$name" = "$confname" ] || [ "$name" = "$confname.bowtie-saved" ]; then
+        body=$(grep -Ev '^[[:space:]]*(#.*)?$' "$f" || true)
+        url=$(printf '%s\n' "$body" | sed -nE 's#^entrypoint[[:space:]]*=[[:space:]]*\[[[:space:]]*"(https://[a-z0-9.-]+)/?"[[:space:]]*,?[[:space:]]*\][[:space:]]*$#\1#p')
+        if [ "$(printf '%s\n' "$body" | grep -c '')" = 1 ] && [ "$url" = "https://$host" ]; then ours=1; fi
+      elif ! LC_ALL=C grep -qi 'entrypoint' "$f" && ! LC_ALL=C grep -q '\\' "$f"; then
+        ours=1
+      fi
+    fi
+    [ "$ours" = 1 ] || { echo "This computer's Bowtie client is already set up, or has configuration that could not be checked. Nothing was changed." >&2; exit 67; }
+  done
+fi
+"""
+
 _UNIX_HELPER = r"""
 set -eu
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
@@ -521,14 +620,7 @@ printf '%s' "$host" | grep -Eq '^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$' || { ech
 printf '%s' "$confname" | grep -Eq '^[a-z][a-z0-9-]{1,30}[a-z0-9]\.conf$' || { echo "file name not accepted" >&2; exit 64; }
 printf '%s' "$want" | grep -Eq '^[0-9a-f]{64}$' || { echo "checksum not accepted" >&2; exit 64; }
 printf '%s' "$fpr" | grep -Eq '^[0-9a-f]{40}$' || { echo "key fingerprint not accepted" >&2; exit 64; }
-if [ -d "$confdir" ]; then
-  for f in "$confdir"/*.conf; do
-    [ -f "$f" ] || continue
-    for url in $(grep -Eo "https?://[^]\"' ,]+" "$f" | sed 's#/*$##' || true); do
-      [ "$url" = "https://$host" ] || { echo "This computer's client is already set up for another Controller. Nothing was changed." >&2; exit 67; }
-    done
-  done
-fi
+""" + _UNIX_CONF_CHECK + r"""
 work=$(mktemp -d /tmp/bowtie-install.XXXXXXXX)
 trap 'rm -rf "${work:?}"' EXIT
 cp -- "$src" "$work/package.$kind"
@@ -598,11 +690,27 @@ if ($want -cnotmatch '^[0-9a-f]{64}$') { exit 64 }
 $sys = Join-Path $env:SystemRoot 'System32'
 $confDir = Join-Path $env:ProgramData 'Bowtie\configuration'
 $wantUrl = 'https://' + $hostName
+# The rule described above other_configuration, applied here as well.
 if (Test-Path -LiteralPath $confDir) {
-  foreach ($f in @(Get-ChildItem -LiteralPath $confDir -Filter '*.conf' -File -ErrorAction SilentlyContinue)) {
-    $text = [string](Get-Content -LiteralPath $f.FullName -Raw)
-    foreach ($m in [regex]::Matches($text, 'https?://[^\]"'' ,\s]+')) {
-      if ($m.Value.TrimEnd('/') -cne $wantUrl) { exit 67 }
+  foreach ($name in @(Get-ChildItem -LiteralPath $confDir -Force | ForEach-Object { $_.Name })) {
+    if ($name.StartsWith('.')) { continue }
+    $read = $name
+    if ($name -clike '*.bowtie-saved') {
+      $orig = $name.Substring(0, $name.Length - 13)
+      if (Test-Path -LiteralPath (Join-Path $confDir $orig)) { $read = $orig }
+    } elseif (-not ($name -clike '*.toml' -or $name -clike '*.conf')) { continue }
+    $item = Get-Item -LiteralPath (Join-Path $confDir $read) -Force
+    if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { exit 67 }
+    $bytes = [IO.File]::ReadAllBytes($item.FullName)
+    if ($read -ceq $confName -or $read -ceq ($confName + '.bowtie-saved')) {
+      try { $text = (New-Object Text.UTF8Encoding($false, $true)).GetString($bytes) } catch { exit 67 }
+      $lines = @($text -split "`n" | Where-Object { $_ -cnotmatch '^[ \t\r\f\v]*(#.*)?$' })
+      if ($lines.Count -ne 1) { exit 67 }
+      $m = [regex]::Match($lines[0], '^entrypoint[ \t\r\f\v]*=[ \t\r\f\v]*\[[ \t\r\f\v]*"(https://[a-z0-9.-]+)/?"[ \t\r\f\v]*,?[ \t\r\f\v]*\][ \t\r\f\v]*$')
+      if (-not $m.Success -or $m.Groups[1].Value -cne $wantUrl) { exit 67 }
+    } else {
+      $raw = [Text.Encoding]::GetEncoding(28591).GetString($bytes)
+      if ($raw.ToLowerInvariant().Contains('entrypoint') -or $raw.Contains('\')) { exit 67 }
     }
   }
 }
@@ -623,9 +731,15 @@ try {
   $conf = Join-Path $confDir $confName
   $before = $null
   if (Test-Path -LiteralPath $conf) { $before = Join-Path $work 'conf.before'; Copy-Item -LiteralPath $conf -Destination $before }
-  Set-Content -LiteralPath $conf -Value ('entrypoint = [ "' + $wantUrl + '" ]') -Encoding ascii
-  $p = Start-Process (Join-Path $sys 'msiexec.exe') -ArgumentList '/i', ('"' + $msi + '"'), '/passive', '/norestart' -Wait -PassThru
-  if ($p.ExitCode -ne 0) {
+  # From here the configuration is being changed. Whatever then goes wrong,
+  # whether the installer fails or cannot be started at all, it is put back.
+  $installed = $false
+  try {
+    Set-Content -LiteralPath $conf -Value ('entrypoint = [ "' + $wantUrl + '" ]') -Encoding ascii
+    $p = Start-Process (Join-Path $sys 'msiexec.exe') -ArgumentList '/i', ('"' + $msi + '"'), '/passive', '/norestart' -Wait -PassThru
+    $installed = ($p.ExitCode -eq 0)
+  } catch { $installed = $false }
+  if (-not $installed) {
     if ($before) { Copy-Item -LiteralPath $before -Destination $conf -Force }
     else { Remove-Item -LiteralPath $conf -Force -ErrorAction SilentlyContinue; Remove-Item -LiteralPath ($conf + '.bowtie-saved') -Force -ErrorAction SilentlyContinue }
     exit 70
@@ -711,7 +825,7 @@ def _run_elevated(command: list[str]) -> tuple[bool, str]:
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise ClientError(f"The installer could not be started: {validate.display(exc, 200)}") from None
     if done.returncode == 67:
-        raise _SetUpElsewhere("This computer's client is already set up for another Controller.")
+        raise _SetUpElsewhere("This computer's client is already set up.")
     if done.returncode != 0:
         state.diagnostic("install", (done.stdout or "") + (done.stderr or ""))
         reasons = {
@@ -732,15 +846,20 @@ def _elsewhere(others: dict | None) -> dict:
         "installed": False,
         "computer": this_computer(),
         "reason": (
-            "This computer's Bowtie client is already set up for another controller, and a "
-            "client belongs to one organization at a time. Nothing was changed."
+            "This computer's Bowtie client is already set up: its configuration folder holds a "
+            "file, other than the one these tools write, that names a controller or could not be "
+            "checked. It is set up for another controller, or was set up by hand or through the "
+            "client's own window. A client belongs to one organization at a time, so nothing was "
+            "changed."
         ),
         **({"existing_configuration": others} if others else {}),
         "configuration_folder": str(config_dir()),
         "next": (
             "Tell the user. Moving this computer means removing it from the controller it "
-            "uses now; that is theirs to decide and do. Another computer can be connected "
-            "by running install_client there."
+            "uses now; that is theirs to decide and do. If it is already set up for this same "
+            "controller it needs no install: call enroll_this_device, or they can approve it in "
+            "the controller's web console. Another computer can be connected by running "
+            "install_client there."
         ),
     }
 
@@ -751,10 +870,10 @@ def install(name: str, hostname: str, headless: bool = False) -> dict:
     want = target()
     ours = f"https://{hostname}"
     # The client refuses a second organization ("not currently a supported
-    # operation"), so this is never done on the user's behalf. Where the
-    # configuration cannot be read from here, the administrator step checks.
-    already = existing_controllers()
-    others = {file: urls for file, urls in (already or {}).items() if any(url != ours for url in urls)}
+    # operation"), so this is never done on the user's behalf. The
+    # administrator step applies the same rule again, and is the only one to
+    # apply it where the configuration cannot be read from here.
+    others = other_configuration(f"{name}.conf", hostname)
     if others:
         return _elsewhere(others)
     package = latest_package(want, headless)
@@ -802,21 +921,172 @@ def install(name: str, hostname: str, headless: bool = False) -> dict:
 # -- which device on the Controller is this computer ---------------------------------
 
 
+class Unproven(ClientError):
+    """Something answered on the client's status port, and the operating
+    system did not show it to be the Bowtie service."""
+
+
+def _loopback(address: str) -> bool:
+    return address in ("0100007F", "7F000001", "0000000000000000FFFF00000100007F", "00000000000000000000FFFF7F000001")
+
+
+def _linux_held_by_root(tables: list[str], mine: int) -> bool:
+    """Linux lists every TCP connection with the user that owns it. The far
+    end of ours must be listed once, established, attached to a running
+    program, and owned by root: only root can have made that socket."""
+    rows = []
+    for table in tables:
+        for line in table.splitlines()[1:]:
+            fields = line.split()
+            if len(fields) < 10 or ":" not in fields[1] or ":" not in fields[2]:
+                continue
+            local, local_port = fields[1].rsplit(":", 1)
+            remote, remote_port = fields[2].rsplit(":", 1)
+            if (
+                _loopback(local) and _loopback(remote)
+                and int(local_port, 16) == STATUS_PORT and int(remote_port, 16) == mine
+            ):
+                rows.append((fields[3], fields[7], fields[9]))
+    # A socket nobody holds any more is listed with owner 0 and inode 0, so
+    # the inode matters as much as the owner.
+    return len(rows) == 1 and rows[0][0] == "01" and rows[0][1] == "0" and rows[0][2] not in ("", "0")
+
+
+def _mac_owner(listing: str, mine: int) -> int | None:
+    """The process macOS lists as holding the far end of our connection."""
+    lines = listing.splitlines()
+    header = next((line.split() for line in lines if line.startswith("Proto")), [])
+    owners = []
+    for line in lines:
+        fields = line.split()
+        if (
+            len(fields) < 7 or fields[3] != f"127.0.0.1.{STATUS_PORT}" or fields[4] != f"127.0.0.1.{mine}"
+            or fields[5] != "ESTABLISHED"
+        ):
+            continue
+        if "process:pid" in header:
+            # A process name may hold spaces; the number after its last colon is the pid.
+            rest = line.split(None, header.index("process:pid") - 2)[-1]
+            found = re.match(r"(.*):(\d+)\s", rest)
+            owners.append(int(found.group(2)) if found else None)
+        elif "pid" in header and header.index("pid") - 2 < len(fields):
+            pid = fields[header.index("pid") - 2]
+            owners.append(int(pid) if pid.isdigit() else None)
+        else:
+            owners.append(None)
+    return owners[0] if len(owners) == 1 else None
+
+
+def _mac_held_by_the_service(mine: int) -> bool:
+    listing = subprocess.run(["/usr/sbin/netstat", "-anv", "-p", "tcp"], capture_output=True, text=True, timeout=20)
+    pid = _mac_owner(listing.stdout, mine) if listing.returncode == 0 else None
+    if not pid:
+        return False
+    # Real user, effective user and program. The real user is what a
+    # set-user-id program started by someone else cannot change.
+    who = subprocess.run(["/bin/ps", "-o", "ruid=,uid=,comm=", "-p", str(pid)],
+                         capture_output=True, text=True, timeout=20)
+    fields = who.stdout.split(None, 2)
+    return (
+        who.returncode == 0 and len(fields) == 3 and fields[0] == "0" and fields[1] == "0"
+        and os.path.basename(fields[2].strip()) == "bowtie-service"
+    )
+
+
+# Fixed text. The port of our own end of the connection arrives in the environment.
+_WINDOWS_OWNER_QUERY = r"""
+$ErrorActionPreference = 'Stop'
+$rows = @(Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort ([int]$env:BOWTIE_MCP_STATUS_PORT) -RemoteAddress 127.0.0.1 -RemotePort ([int]$env:BOWTIE_MCP_OUR_PORT) -State Established)
+$service = Get-CimInstance -ClassName Win32_Service -Filter "Name='bowtie'"
+if ($rows.Count -eq 1 -and $service -and $service.State -eq 'Running' -and $service.StartName -eq 'LocalSystem' -and
+    [int]$service.ProcessId -gt 0 -and [int]$rows[0].OwningProcess -eq [int]$service.ProcessId) { 'held by the Bowtie service' }
+"""
+
+
+def _windows_held_by_the_service(mine: int) -> bool:
+    done = subprocess.run(
+        [_powershell(), "-NoProfile", "-NonInteractive", "-Command", _WINDOWS_OWNER_QUERY],
+        capture_output=True, text=True, timeout=60,
+        env={**os.environ, "BOWTIE_MCP_STATUS_PORT": str(STATUS_PORT), "BOWTIE_MCP_OUR_PORT": str(mine)},
+    )
+    return done.returncode == 0 and done.stdout.strip() == "held by the Bowtie service"
+
+
+def _held_by_the_service(mine: int) -> bool:
+    """Whether the operating system shows the Bowtie service holding the far
+    end of the connection whose near end is our port `mine`.
+
+    The status port is an ordinary one: when the client is not running, any
+    program on this computer can listen there and answer as it likes. The
+    service runs as the system, which no ordinary program can, so the system's
+    own list of who holds which connection settles it. Asked while the
+    connection is still open."""
+    system = platform.system()
+    try:
+        if system == "Linux":
+            tables = []
+            for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+                with contextlib.suppress(OSError):
+                    tables.append(Path(table).read_text())
+            return _linux_held_by_root(tables, mine)
+        if system == "Darwin":
+            return _mac_held_by_the_service(mine)
+        if system == "Windows":
+            return _windows_held_by_the_service(mine)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+    return False
+
+
+def _client_status() -> dict | None:
+    """What the Bowtie client on this computer says about a device waiting
+    for approval. None when nothing answers or nothing is waiting. Unproven
+    when there is such an answer and it cannot be shown to be the client's."""
+    conn = http.client.HTTPConnection("127.0.0.1", STATUS_PORT, timeout=5)
+
+    def ask() -> dict | None:
+        try:
+            conn.connect()
+            mine = conn.sock.getsockname()[1]
+            conn.request("GET", STATUS_PATH, headers={"Accept": "application/json", "Accept-Encoding": "identity"})
+            resp = conn.getresponse()
+            body = resp.read(MAX_STATUS_BYTES + 1)
+        except (OSError, http.client.HTTPException):
+            return None
+        if resp.status != 200 or len(body) > MAX_STATUS_BYTES:
+            return None
+        try:
+            data = json.loads(body)
+        except ValueError:
+            return None
+        if not isinstance(data, dict) or not isinstance(data.get("pending_device"), dict):
+            return None
+        # There is something here that would be acted on, so who said it matters.
+        if conn.sock is None or not _held_by_the_service(mine):
+            raise Unproven(
+                "Something on this computer answers on the Bowtie client's status port, but the "
+                "operating system does not show it to be the Bowtie service."
+            )
+        return data
+
+    try:
+        return net.within(STATUS_SECONDS, ask, conn.close)
+    except net.ResponseRefused:
+        return None
+    finally:
+        conn.close()
+
+
 def local_pending_device(hostname: str) -> dict | None:
     """What the Bowtie client on this computer says about itself while it
     waits for approval on `hostname`: the device id the Controller gave it and
     its tunnel public key. None when the client is not running, is not waiting
     for approval, or is waiting on a different Controller.
 
-    The client answers on a loopback port, so this is its own account of
-    itself and nothing a remote party can influence."""
-    try:
-        with httpx.Client(timeout=5, trust_env=False) as http:
-            resp = http.get(LOCAL_STATUS)
-        data = resp.json() if resp.status_code == 200 else None
-    except (httpx.HTTPError, ValueError):
-        return None
-    device = data.get("pending_device") if isinstance(data, dict) else None
+    Raises Unproven when the answer cannot be tied to the Bowtie service
+    itself. Nothing is then taken from it, and approval is left to a person."""
+    data = _client_status()
+    device = data.get("pending_device") if data else None
     if not isinstance(device, dict):
         return None
     waiting_on = set()
@@ -861,7 +1131,20 @@ def find_this_device(ctl: Controller, name: str, wait_seconds: int = 40) -> dict
     hostname = validate.hostname(state.load(name)["hostname"])
     deadline = time.monotonic() + max(0, min(wait_seconds, 50))
     while True:
-        mine = local_pending_device(hostname)
+        try:
+            mine = local_pending_device(hostname)
+        except Unproven as exc:
+            return {
+                "reason": (
+                    f"{exc} So these tools will not take its word for which device on the "
+                    "Controller is this computer. Nothing was approved."
+                ),
+                "next": (
+                    "Ask the user to approve this computer in the Controller's web console, where "
+                    "they can see it and check its key against the Bowtie client's own window. "
+                    "Do not approve a device for them by its name."
+                ),
+            }
         device = waiting_device(ctl, mine) if mine else None
         if device:
             return {"device": device, "reported": mine}
