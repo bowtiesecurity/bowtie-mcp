@@ -77,7 +77,12 @@ def controller_for(name: str) -> Controller:
     if not dep.get("hostname") or not password:
         raise DeployError(f"Deployment '{name}' has no controller sign-in stored yet.")
     redact.remember(password)
-    return Controller(validate.hostname(dep["hostname"]), dep["admin_email"], password)
+    # While a deployment is being set up, its Controller is reached only at
+    # the address reserved for it, whatever the name resolves to just then.
+    return Controller(
+        validate.hostname(dep["hostname"]), dep["admin_email"], password,
+        connect_to=(dep.get("address") or {}).get("ip"),
+    )
 
 
 # -- plan ----------------------------------------------------------------------
@@ -501,6 +506,10 @@ def _advance(name: str, dep: dict) -> None:
             if ctl.reachable():
                 ctl.login()
                 dep["bootstrap"] = bootstrap.run(ctl, dep)
+                # The tunnel port opens last, after open access has been
+                # confirmed off: until then no tunnel can carry anything.
+                cloud, ctx = _connect(dep)
+                cloud.open_tunnel(ctx, name, dep["firewall"], _ids(dep)["dep_id"])
                 dep["phase"] = "ready"
                 dep["ready_at"] = int(time.time())
                 state.save(name, dep)

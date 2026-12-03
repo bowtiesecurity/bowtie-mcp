@@ -177,7 +177,8 @@ def plan_lines(dep: dict) -> list[str]:
         f"1 EC2 instance ({dep['instance_type']}, {DISK_GB} GB encrypted disk) from Bowtie's public "
         f"image {dep['image']['name']} in {dep['region']}, subnet {dep['network']['subnet']}",
         "1 Elastic IP address",
-        "1 security group open to the internet on TCP 443, UDP 443 and TCP 80",
+        "1 security group open to the internet on TCP 443 and TCP 80, and on UDP 443 (the tunnel) "
+        "once the controller's access rules are set",
     ]
 
 
@@ -198,11 +199,27 @@ def ensure_firewall(sess: boto3.Session, name: str, net: dict, dep_id: str | Non
         GroupId=group_id,
         IpPermissions=[
             {"IpProtocol": "tcp", "FromPort": 443, "ToPort": 443, "IpRanges": everyone},
-            {"IpProtocol": "udp", "FromPort": 443, "ToPort": 443, "IpRanges": everyone},
             {"IpProtocol": "tcp", "FromPort": 80, "ToPort": 80, "IpRanges": everyone},
         ],
     )
     return group_id
+
+
+def open_tunnel(sess: boto3.Session, name: str, group_id: str, dep_id: str | None = None) -> None:
+    """Let tunnel traffic in. Done only once the controller's access rules are
+    set, so no tunnel can carry anything before then."""
+    ec2 = sess.client("ec2")
+    groups = ec2.describe_security_groups(GroupIds=[group_id])["SecurityGroups"]
+    if not groups or not _ours(groups[0], name, dep_id):
+        raise AwsError("The security group is no longer this deployment's, so the tunnel port was not opened.")
+    try:
+        ec2.authorize_security_group_ingress(
+            GroupId=group_id,
+            IpPermissions=[{"IpProtocol": "udp", "FromPort": 443, "ToPort": 443, "IpRanges": [{"CidrIp": "0.0.0.0/0"}]}],
+        )
+    except ClientError as exc:
+        if exc.response["Error"]["Code"] != "InvalidPermission.Duplicate":
+            raise
 
 
 def ensure_address(sess: boto3.Session, name: str, dep_id: str | None = None) -> dict:

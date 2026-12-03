@@ -9,6 +9,9 @@ from __future__ import annotations
 import ipaddress
 import uuid
 
+from urllib.parse import urlsplit
+
+from . import validate
 from .controller import Controller, ControllerError
 
 _NAMESPACE = uuid.UUID("6f0e1c1e-6a8c-4f52-9d35-0b7f1f8a2c11")
@@ -29,13 +32,26 @@ def turn_off_telemetry(ctl: Controller) -> bool:
     return True
 
 
+def _host_of(value: object) -> str:
+    """The host part of an address the Controller reports, with or without a scheme or port."""
+    text = str(value or "").strip().lower()
+    if not text:
+        return ""
+    try:
+        return urlsplit(text if "://" in text else f"//{text}").hostname or ""
+    except ValueError:
+        return ""
+
+
 def _site_of_controller(org: dict, hostname: str) -> dict | None:
-    sites = org.get("sites") or []
-    for site in sites:
+    """The site whose controller answers on exactly this name. A name that
+    merely contains ours is someone else's."""
+    wanted = hostname.lower()
+    for site in org.get("sites") or []:
         for ctrl in site.get("controllers") or []:
-            if hostname in str(ctrl.get("public_address", "")) or hostname in str(ctrl.get("https_endpoint", "")):
+            if wanted in (_host_of(ctrl.get("public_address")), _host_of(ctrl.get("https_endpoint"))):
                 return site
-    return sites[0] if len(sites) == 1 else None
+    return None
 
 
 def add_site_range(ctl: Controller, deployment: str, hostname: str, cidr: str) -> str:
@@ -45,14 +61,16 @@ def add_site_range(ctl: Controller, deployment: str, hostname: str, cidr: str) -
     site = _site_of_controller(org, hostname)
     if not site:
         return "skipped: could not tell which site this controller belongs to"
+    # The id goes into a request path, so it must be an id and nothing else.
+    site_id = validate.object_id(site.get("id"), "site id")
     known = (site.get("routeable_ranges_v4") or []) + (site.get("routeable_ranges_v6") or [])
     if any(str(r.get("range")) == str(network) for r in known):
         return f"{network} was already routable"
     ctl.post(
-        f"/site/{site['id']}/range",
+        f"/site/{site_id}/range",
         {
             "id": _stable_id(deployment, f"range:{network}"),
-            "site_id": site["id"],
+            "site_id": site_id,
             "name": f"{deployment} network",
             "description": "Added by bowtie-mcp at first setup",
             "range": str(network),
@@ -156,7 +174,7 @@ def add_device_addresses(ctl: Controller, deployment: str, hostname: str, cidr: 
             "range": pool,
             "assign-addresses-from-here": "always-assign-random",
             "skip-first-n-addresses": 1,
-            "site-strategies": {site["id"]: {"type": "nat"}},
+            "site-strategies": {validate.object_id(site.get("id"), "site id"): {"type": "nat"}},
         },
     )
     return f"devices get private addresses from {pool}"
@@ -189,17 +207,49 @@ def add_default_dns(ctl: Controller, deployment: str, hostname: str, domain: str
     return f"default DNS entry added for {domain}"
 
 
+def _everywhere(resource: dict) -> bool:
+    """True for a destination that is every address there is."""
+    location = resource.get("location") or {}
+    if str(location.get("type", "")).lower() != "cidr":
+        return False
+    try:
+        return ipaddress.ip_network(str(location.get("value")), strict=False).prefixlen == 0
+    except ValueError:
+        return False
+
+
+def _members(groups: dict, group_id: object, seen: set | None = None) -> set:
+    """The resources in a group, through the groups it inherits from."""
+    seen = set() if seen is None else seen
+    if group_id in seen or not isinstance(groups.get(group_id), dict):
+        return set()
+    seen.add(group_id)
+    group = groups[group_id]
+    found = set(group.get("resources") or [])
+    for parent in group.get("inherited") or []:
+        found |= _members(groups, parent, seen)
+    return found
+
+
 def _open_rules(rules: dict) -> list[dict]:
-    """Enabled rules of the kind the setup wizard creates: every approved
-    device may reach everything."""
+    """Enabled rules that let every approved device reach everything, as the
+    setup wizard's own rule does. Found by what a rule allows as well as by
+    the wizard's name for it, so a renamed copy still counts."""
     groups = rules.get("resource_groups") or {}
-    return [
-        policy for policy in (rules.get("policies") or {}).values()
-        if policy.get("source", {}).get("predicate") == "Always"
-        and policy.get("action") == "Accept"
-        and policy.get("status") != "Disabled"
-        and (groups.get(policy.get("dest")) or {}).get("name") == "Allow All"
-    ]
+    resources = rules.get("resources") or {}
+    found = []
+    for policy in (rules.get("policies") or {}).values():
+        if (
+            policy.get("source", {}).get("predicate") != "Always"
+            or policy.get("action") != "Accept"
+            or policy.get("status") == "Disabled"
+        ):
+            continue
+        named = (groups.get(policy.get("dest")) or {}).get("name") == "Allow All"
+        wide = any(_everywhere(resources.get(member) or {}) for member in _members(groups, policy.get("dest")))
+        if named or wide:
+            found.append(policy)
+    return found
 
 
 def close_open_rules(ctl: Controller) -> str:

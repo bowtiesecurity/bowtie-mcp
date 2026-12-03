@@ -28,7 +28,7 @@ import certifi
 import httpx
 from websockets.sync.client import connect as ws_connect
 
-from . import redact
+from . import net, redact
 
 KEY_RE = re.compile(
     r"This Controller is still being set up\. "
@@ -101,6 +101,9 @@ class _PinnedConnection(http.client.HTTPConnection):
         self.sock = _pinned_socket(self.host, self._pins, self.timeout, self.port)
 
 
+# The setup wizard's answers are small. Anything larger is not one.
+_MAX_SETUP_BYTES = 1024 * 1024
+
 NO_CERTIFICATE = (
     "The controller did not offer its temporary certificate on its address, so setup was stopped "
     "before the setup key could travel unencrypted. Remove this deployment and deploy it with a "
@@ -130,7 +133,10 @@ class Setup:
                     headers["Content-Type"] = "application/json"
                 conn.request(method, path, body=data, headers=headers)
                 resp = conn.getresponse()
-                return resp.status, resp.read()
+                body = resp.read(_MAX_SETUP_BYTES + 1)
+                if len(body) > _MAX_SETUP_BYTES:
+                    raise WizardError("The controller's setup answer was larger than these tools accept.")
+                return resp.status, body
             finally:
                 conn.close()
         except ssl.SSLError:
@@ -161,36 +167,45 @@ class Setup:
 
     # -- on the final name, normal certificate checks --------------------------------------
 
+    # Each of these reaches the name at the address this deployment reserved,
+    # and nowhere else: the certificate must be publicly trusted for the name,
+    # and it must be this machine that presents it.
+
+    def _on_name(self, fqdn: str, method: str, path: str, timeout: float, **kwargs) -> httpx.Response:
+        with httpx.Client(
+            transport=net.PinnedTransport(fqdn, self.ip), timeout=timeout, headers=dict(net.HEADERS)
+        ) as http, http.stream(method, f"https://{fqdn}{path}", **kwargs) as resp:
+            return net.bounded(resp, limit=_MAX_SETUP_BYTES)
+
     def name_is_live(self, fqdn: str) -> bool:
-        """True once DNS resolves and a publicly trusted certificate is being served."""
+        """True once a publicly trusted certificate for the name is being served."""
         try:
-            resp = httpx.get(f"https://{fqdn}/-net/setup/rx_hostname", timeout=8)
+            resp = self._on_name(fqdn, "GET", "/-net/setup/rx_hostname", 8)
             return resp.status_code == 200 and resp.json().get("ok") is True
-        except (httpx.HTTPError, ValueError):
+        except (httpx.HTTPError, ValueError, AttributeError):
             return False
 
     def finished(self, fqdn: str) -> bool:
         try:
-            resp = httpx.get(f"https://{fqdn}/-net/setup", timeout=8, headers={"Cookie": self.cookie})
+            resp = self._on_name(fqdn, "GET", "/-net/setup", 8, headers={"Cookie": self.cookie})
             return resp.status_code == 200 and resp.json().get("done") is True
-        except (httpx.HTTPError, ValueError):
+        except (httpx.HTTPError, ValueError, AttributeError):
             return False
 
     def exchange_on_name(self, fqdn: str, messages: list[dict], done, seconds: float = 20,
                          want_reply: str | None = None) -> dict:
         context = ssl.create_default_context(cafile=certifi.where())
         return _exchange(
-            lambda: ws_connect(f"wss://{fqdn}/-net/setup/stream", ssl=context,
-                               additional_headers={"Cookie": self.cookie}, open_timeout=15),
+            lambda: ws_connect(f"wss://{fqdn}/-net/setup/stream", sock=net.connect_to(self.ip), ssl=context,
+                               server_hostname=fqdn, additional_headers={"Cookie": self.cookie}, open_timeout=15),
             messages, done, seconds, want_reply,
         )
 
     def commit(self, fqdn: str) -> None:
-        resp = httpx.post(
-            f"https://{fqdn}/-net/setup/commit_and_continue",
+        resp = self._on_name(
+            fqdn, "POST", "/-net/setup/commit_and_continue", 15,
             content=json.dumps("initialize"),
             headers={"Content-Type": "application/json", "Cookie": self.cookie},
-            timeout=15,
         )
         answer = resp.json() if resp.content else {}
         if resp.status_code != 200 or answer.get("ok") is not True:

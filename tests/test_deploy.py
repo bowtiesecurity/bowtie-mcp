@@ -72,6 +72,10 @@ class FakeCloud:
         self.records[hostname] = [ip]
         return not self.existing_record
 
+    def open_tunnel(self, sess, name, firewall_id, dep_id=None):
+        self.did.append("tunnel")
+        self.ids.add(dep_id)
+
     def record_values(self, sess, zone_id, hostname):
         return self.records.get(hostname)
 
@@ -247,8 +251,23 @@ def test_apply_can_be_run_again_without_creating_things_twice(cloud):
     first = list(cloud.did)
     password = state.get_secret("acme", "admin_password")
     _apply()
-    assert cloud.did == first
+    assert [step for step in cloud.did if step != "tunnel"] == first  # nothing was made a second time
     assert state.get_secret("acme", "admin_password") == password
+
+
+def test_the_tunnel_port_opens_only_after_the_controllers_rules_are_set(cloud, fake, monkeypatch):
+    _plan()
+    _apply()
+    # The Controller still has the wizard's allow-everything rule on, and it cannot be switched off.
+    fake.resource_groups["g-open"] = {"id": "g-open", "name": "Allow All", "resources": [], "inherited": []}
+    fake.policies["p-open"] = {"id": "p-open", "source": {"id": "s", "predicate": "Always"}, "dest": "g-open",
+                               "action": "Accept", "order": 0, "status": "Enabled"}
+    fake.fail_on = "/policy/upsert_policy"
+    status = deploy.status("acme")
+    assert status["phase"] != "ready" and "tunnel" not in cloud.did
+    fake.fail_on = None
+    assert deploy.status("acme")["phase"] == "ready"
+    assert cloud.did[-1] == "tunnel"
 
 
 def test_a_live_deployment_cannot_be_planned_over(cloud):

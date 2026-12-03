@@ -1116,10 +1116,20 @@ async def upsert_dns_block_list(
     if block_list_id:
         data["id"] = block_list_id
     if upstream:
-        parts = urlsplit(upstream)
-        if parts.scheme not in ("http", "https") or not parts.hostname:
-            return _error("upsert_dns_block_list", Invalid("upstream must be an http or https address."))
-        warnings.append(f"The Controller will download this list from {validate.display(parts.hostname, 80)}.")
+        # The Controller fetches this itself, from inside the user's network.
+        # Only a public name over HTTPS is passed on: never an address, a
+        # sign-in, or a port of the user's own machines.
+        try:
+            parts = urlsplit(upstream)
+            host = validate.hostname(parts.hostname)
+            plain = parts.scheme == "https" and parts.port in (None, 443) and not (parts.username or parts.password)
+        except (ValueError, Invalid):
+            plain = False
+        if not plain or upstream != upstream.strip() or any(ch.isspace() for ch in upstream):
+            return _error("upsert_dns_block_list", Invalid(
+                "upstream must be an https address on a public host name, with no sign-in or port in it."
+            ))
+        warnings.append(f"The Controller itself will download this list from {host}, each time it refreshes.")
         data["upstream"] = upstream
     if contents:
         data["contents"] = contents

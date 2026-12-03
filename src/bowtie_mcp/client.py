@@ -7,7 +7,7 @@ from typing import Any
 
 import httpx
 
-from bowtie_mcp import redact
+from bowtie_mcp import net, redact
 from bowtie_mcp.connection import Connection, resolve
 from bowtie_mcp.controller import said
 from bowtie_mcp.validate import Invalid, display, object_id
@@ -85,7 +85,7 @@ class BowtieClient:
                 base_url=self._base,
                 timeout=30.0,
                 follow_redirects=False,
-                headers={"User-Agent": "bowtie-mcp"},
+                headers=dict(net.HEADERS),
             )
         if not self._authenticated:
             await self._authenticate()
@@ -97,7 +97,9 @@ class BowtieClient:
             self._client.auth = httpx.BasicAuth(self._api_key_id, self._api_key_secret)
             self._authenticated = True
         elif self._username and self._password:
-            resp = await self._client.post(
+            resp = await self._exchange(
+                self._client,
+                "POST",
                 f"{API_PREFIX}/user/login",
                 json={
                     "email_or_username": self._username,
@@ -106,14 +108,23 @@ class BowtieClient:
             )
             if resp.status_code not in (200, 301, 302, 303):
                 raise AuthError(f"Login failed: HTTP {resp.status_code}")
-            for cookie in self._client.cookies.jar:
-                redact.remember(cookie.value)
             self._authenticated = True
         else:
             raise AuthError(
                 "Provide BOWTIE_API_KEY_ID + BOWTIE_API_KEY_SECRET, "
                 "or BOWTIE_USERNAME + BOWTIE_PASSWORD"
             )
+
+    @staticmethod
+    async def _exchange(client: httpx.AsyncClient, method: str, url: str, **kwargs) -> httpx.Response:
+        """One request, with the answer bounded in size and time. Whatever
+        session cookie the Controller sets, on any answer, is kept out of
+        everything these tools return."""
+        async with client.stream(method, url, **kwargs) as resp:
+            answer = await net.abounded(resp)
+        for cookie in client.cookies.jar:
+            redact.remember(cookie.value)
+        return answer
 
     async def _re_authenticate(self) -> None:
         self._authenticated = False
@@ -129,13 +140,13 @@ class BowtieClient:
     ) -> Any:
         client = await self._ensure_client()
         url = f"{API_PREFIX}{path}"
-        resp = await client.request(method, url, json=json, params=params)
+        resp = await self._exchange(client, method, url, json=json, params=params)
 
         # Handle auth expiry — retry once after re-authenticating
         if resp.status_code == 401:
             await self._re_authenticate()
             client = await self._ensure_client()
-            resp = await client.request(method, url, json=json, params=params)
+            resp = await self._exchange(client, method, url, json=json, params=params)
 
         if resp.status_code == 204:
             return {"ok": True}

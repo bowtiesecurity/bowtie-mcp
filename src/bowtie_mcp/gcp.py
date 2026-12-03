@@ -43,6 +43,11 @@ class Gcp:
     """A signed-in connection to one project and region."""
 
     def __init__(self, project: str, region: str, token: str, signed_in_as: str):
+        # Both go into request paths, so each must be a plain name.
+        if not re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", str(project or "")):
+            raise GcpError("That is not a Google Cloud project id.")
+        if not re.fullmatch(r"[a-z]+-[a-z]+[0-9]+", str(region or "")):
+            raise GcpError("That is not a Google Cloud region, such as us-west1.")
         self.project, self.region, self.signed_in_as = project, region, signed_in_as
         self.http = httpx.Client(
             timeout=60, headers={"Authorization": f"Bearer {token}", "User-Agent": "bowtie-mcp"}
@@ -137,6 +142,8 @@ def latest_image(gcp: Gcp) -> dict:
 
 def network(gcp: Gcp, subnet: str | None = None) -> dict:
     subnet = subnet or "default"
+    if not _NAME.fullmatch(subnet):
+        raise GcpError("Give the subnetwork by its name, such as default.")
     found = gcp.call("GET", f"{gcp.base}/regions/{gcp.region}/subnetworks/{subnet}", ok_missing=True)
     if not found:
         raise GcpError(
@@ -187,7 +194,8 @@ def plan_lines(dep: dict) -> list[str]:
         f"1 Compute Engine instance ({dep['instance_type']}, {DISK_GB} GB disk) from Bowtie's shared "
         f"image {dep['image']['name']} in {dep['network']['zone']}",
         "1 static external IP address",
-        "1 firewall rule open to the internet on TCP 443, UDP 443 and TCP 80, for this instance only",
+        "1 firewall rule open to the internet on TCP 443 and TCP 80, and on UDP 443 (the tunnel) once "
+        "the controller's access rules are set, for this instance only",
     ]
 
 
@@ -239,14 +247,23 @@ def ensure_firewall(gcp: Gcp, name: str, net: dict, dep_id: str | None = None) -
                     "direction": "INGRESS",
                     "sourceRanges": ["0.0.0.0/0"],
                     "targetTags": [rule],
-                    "allowed": [
-                        {"IPProtocol": "tcp", "ports": ["80", "443"]},
-                        {"IPProtocol": "udp", "ports": ["443"]},
-                    ],
+                    "allowed": [{"IPProtocol": "tcp", "ports": ["80", "443"]}],
                 },
             )
         )
     return rule
+
+
+def open_tunnel(gcp: Gcp, name: str, rule: str, dep_id: str | None = None) -> None:
+    """Let tunnel traffic in. Done only once the controller's access rules are
+    set, so no tunnel can carry anything before then."""
+    url = f"{gcp.base}/global/firewalls/{_resource(name, dep_id)}"
+    found = gcp.call("GET", url, ok_missing=True)
+    if not found or not _ours(found, name, dep_id):
+        raise GcpError("The firewall rule is no longer this deployment's, so the tunnel port was not opened.")
+    wanted = [{"IPProtocol": "tcp", "ports": ["80", "443"]}, {"IPProtocol": "udp", "ports": ["443"]}]
+    if found.get("allowed") != wanted:
+        gcp.wait(gcp.call("PATCH", url, {"allowed": wanted}))
 
 
 def ensure_address(gcp: Gcp, name: str, dep_id: str | None = None) -> dict:
@@ -333,6 +350,8 @@ def launch(
 ) -> str:
     """Start the controller on its reserved address. Safe to call again."""
     zone = net["zone"]
+    if not _NAME.fullmatch(str(zone)) or not re.fullmatch(r"[a-z0-9-]{1,63}", str(instance_type)):
+        raise GcpError("The zone or machine type is not a name Google Cloud uses.")
     resource = _resource(name, dep_id)
     if _find_instance(gcp, name, dep_id, zone):
         return resource
