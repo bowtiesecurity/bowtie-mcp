@@ -59,7 +59,9 @@ def mock_client():
 
     mock = AsyncMock(spec=BowtieClient)
     mock.connection = ENV_CONNECTION
-    with patch("bowtie_mcp.server._get_client", return_value=mock):
+    # There is no Controller behind the mock to read a state mark from, and a test never goes looking for one.
+    with patch("bowtie_mcp.server._get_client", return_value=mock), \
+            patch("bowtie_mcp.app.state_fingerprint", return_value="0" * 32):
         yield mock
 
 

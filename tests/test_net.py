@@ -279,3 +279,62 @@ async def test_a_block_list_address_must_be_a_public_https_name(mock_client, ups
         assert answer["warnings"][0] == "The Controller itself will download this list from lists.example.org, each time it refreshes."
     else:
         assert "https address on a public host name" in json.dumps(answer) and "change_id" not in answer
+
+
+# -- one limit on a whole exchange -------------------------------------------------------------
+
+
+def test_work_that_finishes_in_time_returns_its_answer_or_its_error():
+    assert net.within(5, lambda: "answer") == "answer"
+    with pytest.raises(ValueError, match="its own"):
+        net.within(5, lambda: (_ for _ in ()).throw(ValueError("its own")))
+
+
+def test_work_that_outlives_its_limit_is_abandoned_and_what_it_held_is_closed():
+    import threading
+
+    released, closed = threading.Event(), []
+    with pytest.raises(net.ResponseRefused, match="too long"):
+        net.within(0.05, released.wait, lambda: closed.append(True))
+    assert closed == [True]
+    released.set()
+    ran = []
+    with pytest.raises(net.ResponseRefused):
+        net.within(-1, lambda: ran.append(True))
+    assert ran == []  # with no time left, nothing is even started
+
+
+def test_an_answer_that_trickles_in_does_not_hold_a_controller_request_open(monkeypatch):
+    import threading
+    import time
+
+    from bowtie_mcp.controller import Controller
+
+    stalled = threading.Event()
+
+    def trickle(request):
+        stalled.wait(5)  # headers that never finish arriving
+        return httpx.Response(200, json={})
+
+    monkeypatch.setattr(net, "RESPONSE_SECONDS", 0.2)
+    ctl = Controller("bowtie.example.com", None, None, httpx.MockTransport(trickle), api_key=("id", "secret-0123456789"))
+    started = time.monotonic()
+    with pytest.raises(httpx.HTTPError):
+        ctl.get("/policy")
+    assert time.monotonic() - started < 2
+    stalled.set()
+
+
+async def test_the_other_client_gives_up_on_a_whole_exchange_too(monkeypatch):
+    import anyio
+
+    from bowtie_mcp.client import BowtieClient
+
+    async def trickle(request):
+        await anyio.sleep(5)
+        return httpx.Response(200, json={})
+
+    monkeypatch.setattr(net, "RESPONSE_SECONDS", 0.2)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(trickle)) as http:
+        with pytest.raises(net.ResponseRefused, match="too long"):
+            await BowtieClient._exchange(http, "GET", "https://bowtie.example.com/-net/api/v0/policy")

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import ipaddress
 import socket
+import threading
 import time
 
 import httpx
@@ -63,6 +64,38 @@ async def abounded(response: httpx.Response, limit: int = MAX_RESPONSE_BYTES, se
             raise ResponseRefused("The Controller's answer took too long to arrive.")
         parts.append(chunk)
     return _rebuilt(response, b"".join(parts))
+
+
+def within(seconds: float, work, give_up=None):
+    """Run `work()` and stop waiting for it after `seconds`.
+
+    The timeouts a connection offers are for silence: each read may take
+    that long, and an answer that trickles in can take as long as it likes.
+    This is a limit on the whole exchange. When it passes, `give_up()` is
+    called to close what `work` was using, and the caller is told."""
+    if seconds <= 0:
+        raise ResponseRefused("The time allowed had already passed, so nothing was asked.")
+    done: dict = {}
+
+    def run() -> None:
+        try:
+            done["value"] = work()
+        except BaseException as exc:  # handed to the caller below
+            done["error"] = exc
+
+    worker = threading.Thread(target=run, daemon=True, name="bowtie-mcp-request")
+    worker.start()
+    worker.join(seconds)
+    if worker.is_alive():
+        if give_up is not None:
+            try:
+                give_up()
+            except Exception:
+                pass
+        raise ResponseRefused("The answer took too long to arrive and was abandoned.")
+    if "error" in done:
+        raise done["error"]
+    return done["value"]
 
 
 def _address(ip: str) -> str:

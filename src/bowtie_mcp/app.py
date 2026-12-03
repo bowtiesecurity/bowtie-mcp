@@ -120,13 +120,16 @@ def controller_for(conn: Connection, transport: httpx.BaseTransport | None = Non
 def state_fingerprint(conn: Connection) -> str | None:
     """A mark of the Controller's rules, people, devices, DNS and sites as
     they stand. A change prepared against one state is not carried out
-    against another. None for a sign-in that cannot read them."""
-    if conn.api_key:
-        return None
+    against another. None only when the Controller refuses this sign-in the
+    reading itself, as it can for an API key that was given less."""
     ctl = controller_for(conn)
     try:
         snap = policy.snapshot(ctl)
         return policy.fingerprint(snap, policy.memberships(ctl, snap))
+    except ControllerError as exc:
+        if conn.api_key and exc.status in (401, 403):
+            return None
+        raise
     finally:
         ctl.close()
 
@@ -170,7 +173,10 @@ def stage(
             "A value will be sent that this preview does not show, for: " + ", ".join(validate.display(h, 60) for h in hidden)
         )
     if fingerprint is None:
-        warnings.append("This sign-in cannot read the Controller's state, so a change made by someone else meanwhile will not be noticed.")
+        warnings.append(
+            "This API key is not allowed to read the Controller's rules, people and devices, so a "
+            "change made by someone else meanwhile will not be noticed."
+        )
     sends = [{"call": method, "with": _shown(scrub(args))} for method, args in calls]
     state.add_proposal(
         conn.label,

@@ -174,8 +174,12 @@ class Setup:
     def _on_name(self, fqdn: str, method: str, path: str, timeout: float, **kwargs) -> httpx.Response:
         with httpx.Client(
             transport=net.PinnedTransport(fqdn, self.ip), timeout=timeout, headers=dict(net.HEADERS)
-        ) as http, http.stream(method, f"https://{fqdn}{path}", **kwargs) as resp:
-            return net.bounded(resp, limit=_MAX_SETUP_BYTES)
+        ) as http:
+            def ask() -> httpx.Response:
+                with http.stream(method, f"https://{fqdn}{path}", **kwargs) as resp:
+                    return net.bounded(resp, limit=_MAX_SETUP_BYTES)
+
+            return net.within(max(timeout * 4, 30), ask, http.close)
 
     def name_is_live(self, fqdn: str) -> bool:
         """True once a publicly trusted certificate for the name is being served."""

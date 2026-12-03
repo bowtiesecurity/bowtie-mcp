@@ -131,8 +131,13 @@ class Controller:
         """One request, with the answer bounded in size and time. Whatever
         session cookie the Controller sets, on any answer, is kept out of
         everything these tools return."""
-        with self._http.stream(method, url, **kwargs) as resp:
-            answer = net.bounded(resp)
+        def ask() -> httpx.Response:
+            with self._http.stream(method, url, **kwargs) as resp:
+                return net.bounded(resp)
+
+        # One limit on the whole exchange, from the request to the last byte.
+        # An exchange that is abandoned takes this connection with it.
+        answer = net.within(net.RESPONSE_SECONDS, ask, self._http.close)
         for cookie in self._http.cookies.jar:
             redact.remember(cookie.value)
         return answer

@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+import anyio
 import httpx
 
 from bowtie_mcp import net, redact
@@ -120,8 +121,13 @@ class BowtieClient:
         """One request, with the answer bounded in size and time. Whatever
         session cookie the Controller sets, on any answer, is kept out of
         everything these tools return."""
-        async with client.stream(method, url, **kwargs) as resp:
-            answer = await net.abounded(resp)
+        try:
+            # One limit on the whole exchange, from the request to the last byte.
+            with anyio.fail_after(net.RESPONSE_SECONDS):
+                async with client.stream(method, url, **kwargs) as resp:
+                    answer = await net.abounded(resp)
+        except TimeoutError:
+            raise net.ResponseRefused("The Controller's answer took too long to arrive and was abandoned.") from None
         for cookie in client.cookies.jar:
             redact.remember(cookie.value)
         return answer
