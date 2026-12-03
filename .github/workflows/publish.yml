@@ -42,16 +42,79 @@ jobs:
           pytest -q
           twine check dist/*
 
+      # The file a reviewed install is made from: every dependency at the
+      # version that was just tested, and this wheel, each named by its hash.
+      - name: Write the lock file for this release
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          version="${TAG#v}"
+          test "$(ls dist/*.whl | wc -l)" = 1
+          sum=$(sha256sum dist/*.whl | cut -d' ' -f1)
+          mkdir lock
+          {
+            cat requirements/runtime.txt
+            printf 'bowtie-mcp==%s \\\n    --hash=sha256:%s\n' "$version" "$sum"
+          } > "lock/bowtie-mcp-$version.lock"
+
+      # Installed the way the README tells a person to, from that file alone,
+      # into an empty environment. The wheel is not on PyPI yet, so it is
+      # offered from dist/; its hash must still be the one in the lock file.
+      - name: Install from the lock file and start the server
+        run: |
+          python -m venv /tmp/locked
+          /tmp/locked/bin/pip install --require-hashes --only-binary :all: --find-links dist -r lock/*.lock
+          /tmp/locked/bin/bowtie-mcp --help > /dev/null
+
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: dist
           path: dist/
           if-no-files-found: error
 
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: lock
+          path: lock/
+          if-no-files-found: error
+
+  # Records publicly that these exact files were built by this workflow from
+  # this tag, and puts the lock file on the release page. It checks out no
+  # code and installs nothing. Nothing reaches PyPI that was not recorded here.
+  attest:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # to add the lock file to the release
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dist
+          path: dist/
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: lock
+          path: lock/
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/*
+            lock/*
+
+      - name: Add the lock file to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$TAG" lock/* --clobber --repo "$GITHUB_REPOSITORY"
+
   # Publishes the tested files and nothing else. It checks out no code and
   # installs nothing; it only holds the right to publish.
   publish:
-    needs: build
+    needs: [build, attest]
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
