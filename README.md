@@ -125,6 +125,7 @@ These prompts come from your MCP client. The server cannot see whether a person 
 | Tool | What it does |
 |---|---|
 | `check_prerequisites`, `plan_deployment` | Read-only. The plan lists what would be created and what it costs. |
+| `plan_controller` | Read-only. A plan for one more Controller in an existing deployment, in one of its sites or a new one. |
 | `apply_deployment`, `deployment_status` | Create the planned resources and follow the boot. |
 | `destroy_deployment` | Delete them. Needs the name repeated. Stops if a DNS record it did not create still points at the address, and keeps the address reserved until the name can no longer lead to it. |
 | `install_client`, `enroll_this_device` | Install the client on this computer (the OS asks for admin rights) and prepare its approval. |
@@ -161,6 +162,22 @@ These prompts come from your MCP client. The server cannot see whether a person 
 
 An existing DNS record is never replaced. If the hostname already has an A record pointing somewhere else, the deployment stops and tells you.
 
+## Adding a Controller to a deployment
+
+`plan_controller` plans one more Controller for a deployment that already runs: a second one beside the first in the same site, or one in another region as a new site. It works for a deployment these tools made and for one you attached with `bowtie-mcp connect`, such as a production cluster set up by hand.
+
+The new Controller has to prove itself to the others with the cluster's sync key (`BOWTIE_SYNC_PSK`). No API returns that key. A deployment these tools make gets one at first boot. For any other cluster, type it once in your own terminal:
+
+```bash
+uvx bowtie-mcp sync-key prod
+```
+
+It is checked with the cluster before it is stored, and it is never shown to the AI agent. Then ask in your own words, for example "add a Controller to prod in AWS eu-central-1 at bowtie-eu.example.com".
+
+The plan reads the cluster first. The new Controller runs the release the cluster runs, joins through one of its Controllers, and gets its own hostname, address and firewall rule in your cloud account. When it asks to join it is approved, recognised by its name, address and site, and no other Controller is changed. For a new site, the new Controller's cloud network can be made routable through it. Removing it with `destroy_deployment` takes out its machine, then its records in the cluster, and nothing else.
+
+The sync key reaches the new instance in its start-up data. Anyone who can read the instance's settings in the cloud account can read it there. Controllers these tools deploy therefore make any Controller that asks to join wait for an admin's approval; out of the box, the key alone is enough. If your cluster still lets Controllers in on the key alone, the plan says so.
+
 ## What Bowtie receives
 
 - From this server: nothing. The controller image is looked up in your own cloud account. The client installer is an anonymous download. It is installed only if it matches its published SHA-256 and carries Bowtie's own signature (Apple Developer ID, Windows code signing, or Bowtie's Linux release key).
@@ -192,7 +209,9 @@ This listens on `127.0.0.1:8080` and serves Streamable HTTP at `http://127.0.0.1
 - If the client on this computer is not waiting for approval on the Controller, `enroll_this_device` approves nothing and asks you to approve the device in the Controller's web console. The same happens when something answers on the client's local status port and the operating system does not show it to be the Bowtie service.
 - One client install runs at a time on a computer. A second one started meanwhile changes nothing and says so.
 - On Windows, state is kept only inside your own user folder.
-- The tool list is long (69). Clients that load every tool up front may need some switched off.
+- The tool list is long (70). Clients that load every tool up front may need some switched off.
+- A Controller can be added only on AWS or Google Cloud, with a hostname in your own domain. It has to reach the Controller it joins through over HTTPS, with a certificate it trusts. Joining copies the organization's data to it, which for a large organization takes a while.
+- An attached cluster is reached through the one Controller named in `bowtie-mcp connect`. While that Controller is down these tools cannot manage the cluster; attach it again under another Controller's name.
 
 ## Diagnostics
 
@@ -200,16 +219,16 @@ Raw output never goes back to the model. Installer messages are kept in `~/.bowt
 
 ## Pinning
 
-`uvx bowtie-mcp` runs the newest release with the newest dependencies that fit, as PyPI serves them. To stay on a release you have reviewed, name it: `uvx bowtie-mcp==0.2.1`.
+`uvx bowtie-mcp` runs the newest release with the newest dependencies that fit, as PyPI serves them. To stay on a release you have reviewed, name it: `uvx bowtie-mcp==0.3.0`.
 
 To install exactly what a release was tested as, use its lock file. It names this package and every dependency by hash. The release workflow builds it, installs from it and starts the server before anything is published, attaches it to the GitHub release, and signs a record that it and the published files came from that workflow run:
 
 ```bash
-gh release download v0.2.1 --repo bowtiesecurity/bowtie-mcp --pattern 'bowtie-mcp-0.2.1.lock'
-gh attestation verify bowtie-mcp-0.2.1.lock --repo bowtiesecurity/bowtie-mcp \
+gh release download v0.3.0 --repo bowtiesecurity/bowtie-mcp --pattern 'bowtie-mcp-0.3.0.lock'
+gh attestation verify bowtie-mcp-0.3.0.lock --repo bowtiesecurity/bowtie-mcp \
   --signer-workflow bowtiesecurity/bowtie-mcp/.github/workflows/publish.yml
 python -m venv ~/.bowtie-mcp-venv
-~/.bowtie-mcp-venv/bin/pip install --require-hashes --only-binary :all: -r bowtie-mcp-0.2.1.lock
+~/.bowtie-mcp-venv/bin/pip install --require-hashes --only-binary :all: -r bowtie-mcp-0.3.0.lock
 ```
 
 Then give your MCP client `~/.bowtie-mcp-venv/bin/bowtie-mcp` as the command. pip refuses any file, this package's included, whose hash is not the one in the lock file. Releases reach PyPI through Trusted Publishing from the same workflow, so no long-lived PyPI token is involved.

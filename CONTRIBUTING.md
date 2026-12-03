@@ -60,6 +60,7 @@ src/bowtie_mcp/
 ├── aws.py, gcp.py    # What each cloud needs created and removed
 ├── cloudinit.py      # First-boot data for an unattended controller
 ├── bootstrap.py      # Settings applied the first time a new controller answers
+├── cluster.py        # Adding a Controller to a running cluster, and taking it out
 ├── wizard.py         # The setup wizard, for the bowtie.direct naming option
 ├── local_client.py   # Download, verify and install the Bowtie client on this computer; approve it
 ├── state.py          # Deployment records, proposals, the change record, secrets
