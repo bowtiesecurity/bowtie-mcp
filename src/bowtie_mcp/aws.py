@@ -144,6 +144,12 @@ def estimate(instance_type: str) -> str:
 
 # How long resolvers may keep answering with a record after it is removed.
 RECORD_TTL = 60
+# Once Route 53 reports a change on all its servers there is nothing more to
+# allow for. A removal these tools did not make themselves cannot be asked
+# about, so the time Route 53 gives for a change to reach its servers is
+# allowed, twice over.
+SETTLE_SECONDS = 0
+UNCONFIRMED_SECONDS = 120
 
 
 def _id(dep_id: str | None) -> str:
@@ -187,21 +193,27 @@ def ensure_firewall(sess: boto3.Session, name: str, net: dict, dep_id: str | Non
     ec2 = sess.client("ec2")
     found = ec2.describe_security_groups(Filters=[_tag_filter(name, dep_id)])["SecurityGroups"]
     if found:
-        return found[0]["GroupId"]
-    group_id = ec2.create_security_group(
-        GroupName=f"bowtie-{name}-{_id(dep_id)[:8]}",
-        Description=f"Bowtie controller {name}: HTTPS, tunnel and certificate checks",
-        VpcId=vpc_id,
-        TagSpecifications=_tags(name, "security-group", dep_id),
-    )["GroupId"]
+        group_id = found[0]["GroupId"]
+    else:
+        group_id = ec2.create_security_group(
+            GroupName=f"bowtie-{name}-{_id(dep_id)[:8]}",
+            Description=f"Bowtie controller {name}: HTTPS, tunnel and certificate checks",
+            VpcId=vpc_id,
+            TagSpecifications=_tags(name, "security-group", dep_id),
+        )["GroupId"]
+    # A group found here was made by an earlier attempt that may have stopped
+    # before its rules were added, so each rule is asked for again. One that
+    # is already there is left as it is.
     everyone = [{"CidrIp": "0.0.0.0/0"}]
-    ec2.authorize_security_group_ingress(
-        GroupId=group_id,
-        IpPermissions=[
-            {"IpProtocol": "tcp", "FromPort": 443, "ToPort": 443, "IpRanges": everyone},
-            {"IpProtocol": "tcp", "FromPort": 80, "ToPort": 80, "IpRanges": everyone},
-        ],
-    )
+    for port in (443, 80):
+        try:
+            ec2.authorize_security_group_ingress(
+                GroupId=group_id,
+                IpPermissions=[{"IpProtocol": "tcp", "FromPort": port, "ToPort": port, "IpRanges": everyone}],
+            )
+        except ClientError as exc:
+            if exc.response["Error"]["Code"] != "InvalidPermission.Duplicate":
+                raise
     return group_id
 
 
@@ -231,15 +243,57 @@ def ensure_address(sess: boto3.Session, name: str, dep_id: str | None = None) ->
     return {"id": made["AllocationId"], "ip": made["PublicIp"]}
 
 
-def _record(r53, zone_id: str, hostname: str) -> dict | None:
+# The fields of an ordinary record: one name, one type, a lifetime and its
+# values. Route 53 also lets several record sets share a name (weighted,
+# latency, failover and the like) and lets a record be an alias. Those carry
+# other fields, and these tools do not interpret them.
+_ORDINARY = {"Name", "Type", "TTL", "ResourceRecords"}
+
+
+def _records(r53, zone_id: str, hostname: str) -> list[dict]:
+    """Every A record set the zone holds under the name."""
     fqdn = hostname.rstrip(".") + "."
-    found = r53.list_resource_record_sets(
-        HostedZoneId=zone_id, StartRecordName=fqdn, StartRecordType="A", MaxItems="1"
-    )["ResourceRecordSets"]
-    for record in found:
-        if record["Name"] == fqdn and record["Type"] == "A":
-            return record
+    found: list[dict] = []
+    start = {"StartRecordName": fqdn, "StartRecordType": "A"}
+    for _page in range(20):
+        page = r53.list_resource_record_sets(HostedZoneId=zone_id, MaxItems="100", **start)
+        for record in page["ResourceRecordSets"]:
+            # The listing is in order of name, then type, so the first record
+            # that is not an A record for this name ends it.
+            if record["Name"] != fqdn or record["Type"] != "A":
+                return found
+            found.append(record)
+        if not page.get("IsTruncated"):
+            return found
+        start = {"StartRecordName": page["NextRecordName"], "StartRecordType": page["NextRecordType"]}
+        if page.get("NextRecordIdentifier"):
+            start["StartRecordIdentifier"] = page["NextRecordIdentifier"]
+    raise AwsError(f"{hostname} has more record sets than these tools will read.")
+
+
+def _ordinary(records: list[dict]) -> dict | None:
+    """The one ordinary record among `records`, if that is all there is."""
+    if len(records) != 1:
+        return None
+    record = records[0]
+    if set(record) <= _ORDINARY and isinstance(record.get("TTL"), int) and record.get("ResourceRecords"):
+        return record
     return None
+
+
+def record_state(sess: boto3.Session, zone_id: str, hostname: str) -> dict:
+    """What the zone holds for the name. {"layout": "none"} when it has no A
+    record; {"layout": "plain", "values": [...], "ttl": seconds} for one
+    ordinary record; {"layout": "other"} for anything else, which is not
+    interpreted. The zone lists a change as soon as it is accepted, before
+    every name server has it (see change_done)."""
+    records = _records(sess.client("route53"), zone_id, hostname)
+    if not records:
+        return {"layout": "none"}
+    record = _ordinary(records)
+    if not record:
+        return {"layout": "other"}
+    return {"layout": "plain", "values": [r["Value"] for r in record["ResourceRecords"]], "ttl": record["TTL"]}
 
 
 def create_record(sess: boto3.Session, zone_id: str, hostname: str, ip: str) -> bool:
@@ -248,10 +302,9 @@ def create_record(sess: boto3.Session, zone_id: str, hostname: str, ip: str) -> 
     anywhere else the deployment stops. Returns True only when this call
     created the record."""
     r53 = sess.client("route53")
-    existing = _record(r53, zone_id, hostname)
-    if existing:
-        values = [r["Value"] for r in existing.get("ResourceRecords", [])]
-        if values == [ip]:
+    existing = record_state(sess, zone_id, hostname)
+    if existing["layout"] != "none":
+        if existing["layout"] == "plain" and existing["values"] == [ip]:
             return False
         raise AwsError(
             f"{hostname} already has an A record in this zone, pointing somewhere else. It was "
@@ -284,23 +337,34 @@ def create_record(sess: boto3.Session, zone_id: str, hostname: str, ip: str) -> 
     return True
 
 
-def record_values(sess: boto3.Session, zone_id: str, hostname: str) -> list[str] | None:
-    """What the zone itself answers for the name, or None if it has no A record."""
-    record = _record(sess.client("route53"), zone_id, hostname)
-    return [r["Value"] for r in record.get("ResourceRecords", [])] if record else None
-
-
-def delete_record(sess: boto3.Session, zone_id: str, hostname: str, ip: str) -> bool:
-    """Remove the record only if it still points at our address."""
+def delete_record(sess: boto3.Session, zone_id: str, hostname: str, ip: str) -> dict | None:
+    """Remove the record only if it is still one ordinary record pointing at
+    our address. Returns Route 53's reference for the removal and the
+    lifetime the record had, which is how long a resolver may go on answering
+    with it. None when nothing was removed."""
     r53 = sess.client("route53")
-    record = _record(r53, zone_id, hostname)
-    if record and [r["Value"] for r in record.get("ResourceRecords", [])] == [ip]:
-        r53.change_resource_record_sets(
-            HostedZoneId=zone_id,
-            ChangeBatch={"Changes": [{"Action": "DELETE", "ResourceRecordSet": record}]},
-        )
-        return True
-    return False
+    record = _ordinary(_records(r53, zone_id, hostname))
+    if not record or [r["Value"] for r in record["ResourceRecords"]] != [ip]:
+        return None
+    change = r53.change_resource_record_sets(
+        HostedZoneId=zone_id,
+        ChangeBatch={"Changes": [{"Action": "DELETE", "ResourceRecordSet": record}]},
+    )["ChangeInfo"]
+    return {"change_id": change["Id"], "ttl": record["TTL"]}
+
+
+def change_done(sess: boto3.Session, zone_id: str, change_id: str, wait_seconds: float = 90) -> bool:
+    """True once Route 53 reports the change on all of its name servers for
+    the zone (INSYNC). Until then some of them may still answer with what was
+    removed, whatever the zone's own listing says."""
+    r53 = sess.client("route53")
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        if r53.get_change(Id=change_id)["ChangeInfo"]["Status"] == "INSYNC":
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(5)
 
 
 def find_instance(sess: boto3.Session, name: str, dep_id: str | None = None) -> dict | None:

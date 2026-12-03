@@ -44,6 +44,8 @@ class Busy(StateError):
 
 def _own_private_dir(path: Path) -> Path:
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if not _POSIX and getattr(os.lstat(path), "st_file_attributes", 0) & 0x400:  # FILE_ATTRIBUTE_REPARSE_POINT
+        raise StateError(f"{path} is a link to somewhere else; state is not kept behind one.")
     if _POSIX:
         info = path.lstat()
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
@@ -60,8 +62,11 @@ def _check_above(path: Path) -> None:
     above it, for one of their own. A folder like /tmp, where only the owner
     of an entry can move it, is fine."""
     me = os.getuid()
-    for parent in Path(os.path.realpath(path)).parents:
-        info = os.stat(parent)
+    for parent in path.parents:
+        try:
+            info = os.stat(parent)
+        except FileNotFoundError:
+            continue  # not made yet; it is looked at again once it has been
         if info.st_uid not in (0, me):
             raise StateError(f"{parent} belongs to another user, so state is not kept beneath it.")
         if info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX:
@@ -120,12 +125,32 @@ def windows_owner_only(sddl: str, me: str) -> bool:
     return "P" in flags and bool(entries) and who <= {me, "SY", "BA", "S-1-5-18", "S-1-5-32-544"}
 
 
+def _inside_profile(path: Path) -> None:
+    """On Windows, who may replace a folder is a matter of each access list
+    above it, which these tools do not judge. The user's own folder is one
+    that Windows itself keeps from other users, so state lives inside it."""
+    profile = Path(os.path.realpath(Path.home()))
+    if profile not in path.parents:
+        raise StateError(
+            f"On Windows, state is kept only inside your own user folder ({profile}). Point "
+            "BOWTIE_MCP_HOME at a folder there, or leave it unset."
+        )
+
+
 def home() -> Path:
-    path = Path(os.environ.get("BOWTIE_MCP_HOME", Path.home() / ".bowtie-mcp"))
-    folder = _own_private_dir(path)
+    configured = Path(os.environ.get("BOWTIE_MCP_HOME", Path.home() / ".bowtie-mcp"))
+    # Everything is opened through the path returned here, so that is the
+    # path that is checked. The folders above the state folder are taken by
+    # their real names first: a link in the spelling that was given cannot
+    # then lead anywhere that was not looked at.
+    path = Path(os.path.realpath(configured.parent)) / configured.name
     if _POSIX:
-        _check_above(folder)
+        _check_above(path)  # before anything is made or opened there
+        folder = _own_private_dir(path)
+        _check_above(folder)  # and again, with whatever was just made
     else:
+        _inside_profile(path)
+        folder = _own_private_dir(path)
         _windows_private(folder)
     return folder
 
@@ -226,9 +251,12 @@ def deployment_lock(name: str):
     could act on the same stale record. An operation that finds another one
     under way does not wait for it: it says so."""
     path = _side_file(name, "lock")
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    held = False
-    try:
+    busy = Busy(
+        f"Another operation on deployment '{name}' is still running. Nothing was done; "
+        "try again when it has finished."
+    )
+    for _attempt in range(5):
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
         try:
             if _POSIX:
                 import fcntl
@@ -238,24 +266,38 @@ def deployment_lock(name: str):
                 import msvcrt
 
                 msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-            held = True
         except OSError:
-            raise Busy(
-                f"Another operation on deployment '{name}' is still running. Nothing was done; "
-                "try again when it has finished."
-            ) from None
+            os.close(fd)
+            raise busy from None
+        # The lock is on a file, and the last holder may have removed that
+        # file's name between our opening it and locking it. Only a lock on
+        # the file the name still leads to is the deployment's lock.
+        try:
+            ours, named = os.fstat(fd), os.stat(path, follow_symlinks=False)
+            current = (ours.st_dev, ours.st_ino) == (named.st_dev, named.st_ino)
+        except OSError:
+            current = False
+        if current:
+            break
+        os.close(fd)
+    else:
+        raise busy
+    try:
         yield
     finally:
-        if held and not _POSIX:
+        # A deployment that no longer exists needs no lock file. Its name is
+        # removed while the lock is still held, so nobody can take the old
+        # file for the lock afterwards (see above).
+        if not _path(name).exists():
+            with contextlib.suppress(OSError):
+                path.unlink()
+        if not _POSIX:
             import msvcrt
 
             with contextlib.suppress(OSError):
                 os.lseek(fd, 0, os.SEEK_SET)
                 msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
         os.close(fd)
-        if held and not _path(name).exists():
-            with contextlib.suppress(OSError):
-                path.unlink()
 
 
 def exists(name: str) -> bool:
@@ -342,7 +384,7 @@ def get_secret(name: str, key: str) -> str | None:
 def delete_secrets(name: str) -> None:
     ring = _keyring()
     if ring:
-        for key in ("admin_password", "setup_key"):
+        for key in ("admin_password", "admin_password_hash", "setup_key"):
             try:
                 ring.delete_password(_SERVICE, f"{name}:{key}")
             except Exception:

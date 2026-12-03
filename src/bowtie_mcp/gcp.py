@@ -204,6 +204,12 @@ _NAME = re.compile(r"[a-z]([-a-z0-9]{0,61}[a-z0-9])?")
 
 # How long resolvers may keep answering with a record after it is removed.
 RECORD_TTL = 60
+# Cloud DNS reports a change done when it has been sent to its name servers,
+# and says they may not have it yet. This much longer is allowed before the
+# record's own lifetime starts to count. A removal these tools did not make
+# themselves cannot be asked about at all, and is allowed the same.
+SETTLE_SECONDS = 120
+UNCONFIRMED_SECONDS = 120
 
 
 def _id(dep_id: str | None) -> str:
@@ -278,22 +284,47 @@ def ensure_address(gcp: Gcp, name: str, dep_id: str | None = None) -> dict:
     return {"id": found["name"], "ip": found["address"]}
 
 
-def _rrset(gcp: Gcp, zone_id: str, hostname: str) -> dict | None:
+def _rrsets(gcp: Gcp, zone_id: str, hostname: str) -> list[dict]:
     fqdn = hostname.rstrip(".") + "."
     found = gcp.call(
         "GET", f"{DNS}/projects/{gcp.project}/managedZones/{zone_id}/rrsets?name={fqdn}&type=A"
     ) or {}
-    sets = found.get("rrsets", [])
-    return sets[0] if sets else None
+    return list(found.get("rrsets", []))
+
+
+def _ordinary(sets: list[dict]) -> dict | None:
+    """The one ordinary record among `sets`, if that is all there is. A
+    record with a routing policy answers differently for different askers,
+    and these tools do not interpret it."""
+    if len(sets) != 1:
+        return None
+    record = sets[0]
+    if record.get("rrdatas") and not record.get("routingPolicy") and isinstance(record.get("ttl"), int):
+        return record
+    return None
+
+
+def record_state(gcp: Gcp, zone_id: str, hostname: str) -> dict:
+    """What the zone holds for the name. {"layout": "none"} when it has no A
+    record; {"layout": "plain", "values": [...], "ttl": seconds} for one
+    ordinary record; {"layout": "other"} for anything else, which is not
+    interpreted."""
+    sets = _rrsets(gcp, zone_id, hostname)
+    if not sets:
+        return {"layout": "none"}
+    record = _ordinary(sets)
+    if not record:
+        return {"layout": "other"}
+    return {"layout": "plain", "values": list(record["rrdatas"]), "ttl": record["ttl"]}
 
 
 def create_record(gcp: Gcp, zone_id: str, hostname: str, ip: str) -> bool:
     """Add the A record. An existing record is never replaced. Returns True
     only when this call created the record."""
     fqdn = hostname.rstrip(".") + "."
-    existing = _rrset(gcp, zone_id, hostname)
-    if existing:
-        if existing.get("rrdatas") == [ip]:
+    existing = record_state(gcp, zone_id, hostname)
+    if existing["layout"] != "none":
+        if existing["layout"] == "plain" and existing["values"] == [ip]:
             return False
         raise GcpError(
             f"{hostname} already has an A record in this zone, pointing somewhere else. It was "
@@ -305,21 +336,34 @@ def create_record(gcp: Gcp, zone_id: str, hostname: str, ip: str) -> bool:
     return True
 
 
-def record_values(gcp: Gcp, zone_id: str, hostname: str) -> list[str] | None:
-    """What the zone itself answers for the name, or None if it has no A record."""
-    existing = _rrset(gcp, zone_id, hostname)
-    return list(existing.get("rrdatas") or []) if existing else None
+def delete_record(gcp: Gcp, zone_id: str, hostname: str, ip: str) -> dict | None:
+    """Remove the record only if it is still one ordinary record pointing at
+    our address. Returns Cloud DNS's reference for the removal and the
+    lifetime the record had, which is how long a resolver may go on answering
+    with it. None when nothing was removed."""
+    record = _ordinary(_rrsets(gcp, zone_id, hostname))
+    if not record or record["rrdatas"] != [ip]:
+        return None
+    change = gcp.call(
+        "POST", f"{DNS}/projects/{gcp.project}/managedZones/{zone_id}/changes", {"deletions": [record]}
+    ) or {}
+    return {"change_id": str(change.get("id") or ""), "ttl": record["ttl"]}
 
 
-def delete_record(gcp: Gcp, zone_id: str, hostname: str, ip: str) -> bool:
-    """Remove the record only if it still points at our address."""
-    existing = _rrset(gcp, zone_id, hostname)
-    if existing and existing.get("rrdatas") == [ip]:
-        gcp.call(
-            "POST", f"{DNS}/projects/{gcp.project}/managedZones/{zone_id}/changes", {"deletions": [existing]}
-        )
-        return True
-    return False
+def change_done(gcp: Gcp, zone_id: str, change_id: str, wait_seconds: float = 90) -> bool:
+    """True once Cloud DNS reports the change done. That means it has been
+    sent to the name servers, not that each of them has it yet, which is what
+    SETTLE_SECONDS is for."""
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", change_id):
+        raise GcpError("The reference for the DNS change is not in the form Cloud DNS gives.")
+    deadline = time.monotonic() + wait_seconds
+    while True:
+        change = gcp.call("GET", f"{DNS}/projects/{gcp.project}/managedZones/{zone_id}/changes/{change_id}") or {}
+        if change.get("status") == "done":
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(5)
 
 
 def _find_instance(gcp: Gcp, name: str, dep_id: str | None = None, zone: str | None = None) -> dict | None:

@@ -253,16 +253,24 @@ def _open_rules(rules: dict) -> list[dict]:
 
 
 def close_open_rules(ctl: Controller) -> str:
-    """Switch off the wizard's allow-everything rule, then read the rules back.
-    If one is still on, this fails, and the controller is not reported ready."""
+    """Switch off the wizard's allow-everything rule, have the Controller put
+    its rules into force, then read the rules back. If the Controller does
+    not confirm, or a rule is still on, this fails: the controller is not
+    reported ready and its tunnel port stays shut."""
     found = _open_rules(ctl.get("/policy") or {})
     for policy in found:
         ctl.post("/policy/upsert_policy", {**policy, "status": "Disabled"})
-    if found:
-        try:
-            ctl.post("/policy/force_refresh")
-        except Exception:
-            pass
+    # The Controller rebuilds what it enforces from its rules and answers
+    # only once that is done. Asked every time, not only after a change here,
+    # so what is in force is known to match what is read back below.
+    try:
+        ctl.post("/policy/force_refresh")
+    except ControllerError as exc:
+        raise ControllerError(
+            "The controller did not confirm that its access rules are in force, so it was not "
+            f"marked ready and its tunnel port stays shut. {exc}",
+            exc.status,
+        ) from None
     if _open_rules(ctl.get("/policy") or {}):
         raise ControllerError(
             "The setup wizard's allow-everything rule could not be switched off, so the "

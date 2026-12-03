@@ -378,10 +378,14 @@ def _points_at(hostname: str, ip: str) -> str:
 
 def _launch(name: str, dep: dict, user_data: str | None = None, phase: str = "booting") -> None:
     if user_data is None:
-        password = state.get_secret(name, "admin_password")
-        user_data = cloudinit.unattended(
-            dep["hostname"], dep["admin_email"], cloudinit.hash_password(password)
-        )
+        # The hash is salted, so making it again would give a different
+        # launch request, and a cloud that is asked twice for "the same"
+        # machine with different contents refuses. It is made once and kept.
+        password_hash = state.get_secret(name, "admin_password_hash")
+        if not password_hash:
+            password_hash = cloudinit.hash_password(state.get_secret(name, "admin_password"))
+            state.set_secret(name, "admin_password_hash", password_hash)
+        user_data = cloudinit.unattended(dep["hostname"], dep["admin_email"], password_hash)
     cloud, ctx = _connect(dep)
     dep["instance_id"] = cloud.launch(
         ctx, name, dep["image"], dep["network"], dep["firewall"], dep["address"],
@@ -630,6 +634,53 @@ def destroy(name: str, confirm_name: str, accept_dangling_dns: bool = False) -> 
         return _destroy(name, accept_dangling_dns)
 
 
+# The longest one call will wait, holding the address, for resolvers to forget
+# a removed record. A record with a longer lifetime than this is waited for
+# across calls instead.
+MAX_ADDRESS_HOLD = 150
+
+
+def _release_dns(cloud, ctx, name: str, dep: dict, removed: list[str]) -> tuple[str, str | None]:
+    """Take away the DNS record these tools made, and establish when the last
+    resolver can have forgotten it.
+
+    Returns whether the zone still leads the name to this deployment's
+    address ("yes", "no", or "unknown" for a record these tools do not
+    interpret), and a sentence saying what is being waited for when the
+    provider has not yet confirmed the removal. Each step is saved as it is
+    taken, so a later call carries on from it."""
+    dns, hostname, address = dep["dns"], dep["hostname"], dep["address"]["ip"]
+    zone = dns["zone_id"]
+    if dns.get("created"):
+        gone = cloud.delete_record(ctx, zone, hostname, address)
+        if gone:
+            removed.append(f"DNS record {hostname}")
+            dns.update(created=False, change_id=gone["change_id"], ttl=int(gone["ttl"]), removed_at=None)
+            state.save(name, dep)
+    if dns.get("change_id"):
+        # The zone lists the record as gone at once. Its name servers stop
+        # answering with it only when the provider says the change is done.
+        if not cloud.change_done(ctx, zone, dns["change_id"]):
+            return "unknown", (
+                f"The DNS provider has not yet confirmed that the record for {hostname} is gone from "
+                "all of its name servers."
+            )
+        dns.update(change_id=None, removed_at=int(time.time()) + cloud.SETTLE_SECONDS)
+        state.save(name, dep)
+    found = cloud.record_state(ctx, zone, hostname)
+    if found["layout"] == "plain":
+        pointing = "yes" if address in found["values"] else "no"
+    else:
+        pointing = "no" if found["layout"] == "none" else "unknown"
+    if pointing == "no" and dns.get("created"):
+        # The record these tools made is gone, or points elsewhere, and they
+        # did not remove it: when that happened, and with what lifetime, is
+        # not known. It is treated as having just happened.
+        dns.update(created=False, ttl=cloud.RECORD_TTL, removed_at=int(time.time()) + cloud.UNCONFIRMED_SECONDS)
+        state.save(name, dep)
+    return pointing, None
+
+
 def _whose_dns(dep: dict) -> str:
     if dep.get("naming") == "bowtie_direct":
         return "Only Bowtie can remove a bowtie.direct name; ask Bowtie support."
@@ -666,20 +717,20 @@ def _destroy(name: str, accept_dangling_dns: bool) -> dict:
     address = (dep.get("address") or {}).get("ip")
     dns = dep.get("dns") or {}
     removed: list[str] = []
-    pointing = "no"
+    pointing, not_yet = "no", None
     if hostname and address:
-        if dns.get("zone_id") and (dns.get("created") or dns.get("removed_at")):
-            # Our own record: take it away, then ask the zone itself, which
-            # no resolver's cache can contradict.
-            if dns.get("created") and cloud.delete_record(ctx, dns["zone_id"], hostname, address):
-                removed.append(f"DNS record {hostname}")
-                dns["created"], dns["removed_at"] = False, int(time.time())
-                dep["dns"] = dns
-                state.save(name, dep)
-            values = cloud.record_values(ctx, dns["zone_id"], hostname)
-            pointing = "yes" if values and address in values else "no"
+        if dns.get("zone_id") and (dns.get("created") or dns.get("change_id") or dns.get("removed_at")):
+            pointing, not_yet = _release_dns(cloud, ctx, name, dep, removed)
         else:
             pointing = _points_at(hostname, address)
+    if not_yet and not accept_dangling_dns:
+        return {
+            "deployment": name,
+            "removed": removed,
+            "blocked": (
+                f"Nothing else was removed yet. {not_yet} Call destroy_deployment again in a minute."
+            ),
+        }
     if pointing != "no" and not accept_dangling_dns:
         seen = (
             f"{hostname} still points at this deployment's address ({address})"
@@ -697,11 +748,27 @@ def _destroy(name: str, accept_dangling_dns: bool) -> dict:
             ),
         }
 
+    # Resolvers that asked before the record went may go on answering with it
+    # for the lifetime it was published with. The address is kept until then.
+    lifetime = dns.get("ttl") or cloud.RECORD_TTL
+    held_until = dns["removed_at"] + lifetime if dns.get("removed_at") else 0
+    if held_until - time.time() > MAX_ADDRESS_HOLD and not accept_dangling_dns:
+        minutes = max(1, int(-(-(held_until - time.time()) // 60)))  # rounded up
+        return {
+            "deployment": name,
+            "removed": removed,
+            "blocked": (
+                f"Nothing else was removed yet. The DNS record for {hostname} is gone, but resolvers may "
+                f"answer with it for about {minutes} more minutes: the lifetime it was published with "
+                f"({lifetime} seconds), counted from when its removal can be taken to have reached every "
+                "name server. The address is kept until then, so that nobody else can be given it while "
+                "the name still leads there. Call destroy_deployment again after that."
+            ),
+        }
+
     def before_release() -> None:
-        # Resolvers may answer with the removed record for a little longer.
-        # The address is kept until they cannot.
-        if dns.get("removed_at"):
-            time.sleep(max(0.0, dns["removed_at"] + cloud.RECORD_TTL - time.time()))
+        if not accept_dangling_dns:
+            time.sleep(max(0.0, held_until - time.time()))
 
     removed += cloud.destroy(ctx, name, before_release=before_release, **_ids(dep))
     state.delete(name)

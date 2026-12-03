@@ -425,6 +425,38 @@ def test_a_single_change_is_refused_if_the_controller_changed_meanwhile(wired, f
     client.upsert_dns_config.assert_not_called()
 
 
+def test_an_api_key_that_can_read_the_state_gets_the_same_check(wired, fake, monkeypatch):
+    import httpx
+    from fake_controller import API
+
+    from bowtie_mcp.controller import ControllerError
+
+    conn = connection.Connection(label=wired, base_url="https://bowtie.example.com", api_key=("key-id", "key-secret-0123456789"))
+    refuse = {"status": None}
+
+    def handle(request):
+        assert request.headers["authorization"].startswith("Basic ")
+        if refuse["status"]:
+            return httpx.Response(refuse["status"], text="no")
+        return fake._route(request.method, request.url.path.removeprefix(API), None)
+
+    monkeypatch.setattr(app_mod, "controller_for",
+                        lambda c, transport=None: Controller.for_connection(c, httpx.MockTransport(handle)))
+    mark = app_mod.state_fingerprint(conn)
+    assert mark
+    fake.devices[LAPTOP_ID]["state"] = "accepted"
+    assert app_mod.state_fingerprint(conn) not in (None, mark)
+    # A key that was given less cannot read the state. The preview then says so.
+    refuse["status"] = 403
+    assert app_mod.state_fingerprint(conn) is None
+    staged = app_mod.stage(conn, "upsert_dns_config", "add DNS", {}, [["upsert_dns_config", [{"name": "Office"}]]])
+    assert any("not allowed to read" in warning for warning in staged["warnings"])
+    # Any other failure is a failure, not permission to go ahead unchecked.
+    refuse["status"] = 500
+    with pytest.raises(ControllerError):
+        app_mod.state_fingerprint(conn)
+
+
 def test_a_change_to_dns_or_sites_counts_as_a_change(wired, fake):
     conn = connection.resolve(wired)
     before = app_mod.state_fingerprint(conn)
@@ -467,6 +499,18 @@ def test_approval_is_refused_if_the_device_has_another_key_by_then(wired, fake, 
 def test_approval_is_refused_if_this_computers_client_no_longer_reports_that_device(wired, fake, monkeypatch):
     client, staged = _enroll(wired, fake, monkeypatch)
     monkeypatch.setattr(local_client, "local_pending_device", lambda hostname: None)
+    answer = _call("apply_change", {"change_id": staged["change_id"]})
+    assert "Nothing was approved" in answer["error"]
+    client.change_device_state.assert_not_called()
+
+
+def test_approval_is_refused_if_the_answer_can_no_longer_be_tied_to_the_bowtie_service(wired, fake, monkeypatch):
+    client, staged = _enroll(wired, fake, monkeypatch)
+
+    def unproven(hostname):
+        raise local_client.Unproven("not shown to be the Bowtie service")
+
+    monkeypatch.setattr(local_client, "local_pending_device", unproven)
     answer = _call("apply_change", {"change_id": staged["change_id"]})
     assert "Nothing was approved" in answer["error"]
     client.change_device_state.assert_not_called()
@@ -517,6 +561,81 @@ def test_state_is_not_kept_beneath_a_folder_other_users_can_change(tmp_path, mon
         state.home()
     os.chmod(shared, 0o1777)  # like /tmp: only an entry's owner can move it
     assert state.home() == shared / "state"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permissions")
+def test_the_folders_that_are_checked_are_the_folders_that_are_used(tmp_path, monkeypatch):
+    # The spelling that was given goes through a link. What is above the link
+    # says nothing about where it leads, so the place it leads is what is
+    # checked, and that place is what every later open goes through.
+    real = tmp_path / "real"
+    real.mkdir()
+    (tmp_path / "via").symlink_to(real)
+    monkeypatch.setenv("BOWTIE_MCP_HOME", str(tmp_path / "via" / "state"))
+    assert state.home() == real.resolve() / "state"
+    state.save("acme", {"name": "acme"})
+    assert (real / "state" / "deployments" / "acme.json").exists()
+    # The link is moved to a folder anyone can change: the next use sees that folder, and refuses it.
+    loose = tmp_path / "loose"
+    loose.mkdir()
+    os.chmod(loose, 0o777)
+    (tmp_path / "via").unlink()
+    (tmp_path / "via").symlink_to(loose)
+    with pytest.raises(state.StateError, match="Other users can change"):
+        state.load("acme")
+    assert not (loose / "state").exists()  # refused before anything was made there
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permissions")
+def test_a_state_folder_that_is_itself_a_link_is_refused(tmp_path, monkeypatch):
+    (tmp_path / "elsewhere").mkdir()
+    (tmp_path / "state").symlink_to(tmp_path / "elsewhere")
+    monkeypatch.setenv("BOWTIE_MCP_HOME", str(tmp_path / "state"))
+    with pytest.raises(state.StateError, match="must be a real folder"):
+        state.home()
+
+
+def test_on_windows_state_lives_only_inside_the_users_own_folder(tmp_path, monkeypatch):
+    profile = tmp_path / "Users" / "alice"
+    profile.mkdir(parents=True)
+    monkeypatch.setattr(state.Path, "home", classmethod(lambda cls: profile))
+    state._inside_profile(profile.resolve() / ".bowtie-mcp")
+    state._inside_profile(profile.resolve() / "work" / "bowtie")
+    for elsewhere in (tmp_path / "shared" / "state", profile.resolve(), profile.resolve().parent / "alice-other" / "state"):
+        with pytest.raises(state.StateError, match="only inside your own user folder"):
+            state._inside_profile(elsewhere)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file locks")
+def test_a_lock_on_a_file_whose_name_was_removed_is_not_the_deployments_lock(tmp_path):
+    # One operation removed the deployment and, with it, the lock file's name,
+    # while another had the old file open and was about to lock it.
+    import fcntl
+
+    lock = state._side_file("acme", "lock")
+    stale = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+    with state.deployment_lock("acme"):
+        pass  # no deployment record exists, so the name is removed on the way out
+    assert not lock.exists()
+    fcntl.flock(stale, fcntl.LOCK_EX | fcntl.LOCK_NB)  # the old file can still be locked...
+    try:
+        with state.deployment_lock("acme"):  # ...and that holds nobody else out, because it is not the lock
+            with pytest.raises(state.Busy):
+                with state.deployment_lock("acme"):
+                    pass
+    finally:
+        os.close(stale)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file locks")
+def test_the_lock_file_stays_while_the_deployment_exists_and_goes_with_it(tmp_path):
+    state.save("acme", {"name": "acme"})
+    with state.deployment_lock("acme"):
+        pass
+    assert state._side_file("acme", "lock").exists()
+    with state.deployment_lock("acme"):
+        state.delete("acme")
+    assert not state._side_file("acme", "lock").exists()
 
 
 @pytest.mark.parametrize("sddl, private", [

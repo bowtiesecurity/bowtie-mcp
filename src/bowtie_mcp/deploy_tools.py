@@ -107,6 +107,12 @@ def destroy_deployment(name: str, confirm_name: str, accept_dangling_dns: bool =
     deployment's address, nothing is removed and the answer says why. Pass
     accept_dangling_dns=true only after the user has agreed to leave that
     name pointing at an address they will no longer hold.
+
+    The DNS record these tools created goes first, and the address is given
+    up only once the DNS provider confirms the record is gone and resolvers
+    can no longer be answering with it. That is usually a minute or two
+    inside this call. When it will be longer the answer says so under
+    "blocked" with nothing else removed; call again when it says to.
     """
     return deploy.destroy(name, confirm_name, accept_dangling_dns)
 
@@ -119,10 +125,10 @@ def install_client(name: str, headless: bool = False) -> dict:
     """Download the newest Bowtie client for this computer, check it against
     its published checksum and Bowtie's signature, point it at the
     deployment's controller and install it. The operating system asks the
-    user for admin rights. If this computer is already set up for a
-    different controller nothing is changed: a client belongs to one
-    organization at a time. `headless` picks the Linux package with no
-    desktop tray.
+    user for admin rights. If this computer's client is already set up, for
+    another controller or by hand or through its own window, nothing is
+    changed: a client belongs to one organization at a time. `headless`
+    picks the Linux package with no desktop tray.
     """
     dep = state.load(name)
     if dep.get("phase") != "ready":
@@ -135,8 +141,11 @@ def enroll_this_device(name: str, wait_seconds: int = 40) -> dict:
     """Find this computer on the controller and prepare its approval, so the
     tunnel can come up without anyone opening the web console. The computer
     is recognised by the device id and tunnel key its own client reports,
-    never by its name. Changes nothing: returns a change_id for apply_change,
-    to be used after the user agrees.
+    never by its name, and only when the operating system shows that the
+    answer came from the Bowtie service itself. When it does not, nothing is
+    prepared and the user approves the device in the web console. Changes
+    nothing: returns a change_id for apply_change, to be used after the user
+    agrees.
     """
     conn = resolve(name)
     ctl = _app.controller_for(conn)
