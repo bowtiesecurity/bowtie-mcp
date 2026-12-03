@@ -157,7 +157,6 @@ def test_an_installer_bowtie_did_not_sign_is_not_run(monkeypatch, downloads):
     monkeypatch.setattr(local_client, "_run_elevated", lambda command: ran.append(command) or (True, ""))
     monkeypatch.setattr(local_client, "config_dir", lambda: state.home() / "configuration")
     monkeypatch.setattr(local_client, "target", lambda: {"os": "macos", "type": "pkg"})
-    monkeypatch.setattr(local_client, "local_public_keys", lambda: set())
     real = httpx.Client
     body = downloads["body"]
 
@@ -203,16 +202,15 @@ def test_when_no_admin_prompt_is_possible_the_user_is_sent_to_their_own_terminal
 
 
 def test_the_windows_step_embeds_values_as_data_and_writes_no_script_file():
-    token = "ab" * 16
     command = local_client._windows_command(
         local_client.Path(r"C:\Users\A B\.bowtie-mcp\installs\acme\bowtie.msi"), "0" * 64, "acme.conf",
-        "bowtie.example.com", token,
+        "bowtie.example.com",
     )
     assert command[:4] == ["powershell", "-NoProfile", "-NonInteractive", "-Command"]
     encoded = command[4].split("'-EncodedCommand','")[1].split("'")[0]
     script = base64.b64decode(encoded).decode("utf-16-le")
     assert "@" not in script.replace("@(", "")  # every placeholder was filled
-    for value in ("bowtie.example.com", "acme.conf", r"C:\Users\A B", token):
+    for value in ("bowtie.example.com", "acme.conf", r"C:\Users\A B"):
         assert value not in script and base64.b64encode(value.encode()).decode() in script
     # only base64 characters ever sit between the launcher's quotes
     assert set(encoded) <= set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=")
@@ -357,37 +355,112 @@ def test_an_rpm_signed_with_another_key_is_refused():
 
 # -- which device is this computer ---------------------------------------------------
 
+# Other tests are kept away from the real status interface (see conftest); these use it through a stand-in.
+_REAL_LOCAL_PENDING_DEVICE = local_client.local_pending_device
 
-def test_this_computer_is_found_by_its_tunnel_key(ctl, fake, live, monkeypatch):
-    monkeypatch.setattr(local_client, "local_public_keys", lambda: {LAPTOP_KEY})
+
+# What a client waiting for approval answered on its local status interface
+# (release 26.11.003 on Linux), with the id and key replaced.
+def _waiting_client(device_id=LAPTOP_ID, key=LAPTOP_KEY, controller="https://bowtie.example.com/"):
+    return {
+        "pending_device": {"id": device_id, "name": "alice-laptop", "public_key": key, "public_key_type": "X25519",
+                           "state": "pending", "device_os": "linux", "controller_id": None},
+        "pending_entrypoints": [controller],
+        "service_error": None,
+    }
+
+
+@pytest.fixture
+def local_status(monkeypatch):
+    """Stand in for the client's status interface on this computer."""
+    monkeypatch.setattr(local_client, "local_pending_device", _REAL_LOCAL_PENDING_DEVICE)
+    said = {"answer": _waiting_client(), "status": 200, "asked": [], "options": []}
+
+    def handle(request):
+        said["asked"].append(str(request.url))
+        if said["answer"] is None:
+            raise httpx.ConnectError("refused")
+        return httpx.Response(said["status"], json=said["answer"])
+
+    real = httpx.Client
+
+    def patched(*args, **kwargs):
+        said["options"].append(kwargs)
+        return real(*args, **{**kwargs, "transport": httpx.MockTransport(handle)})
+
+    monkeypatch.setattr(local_client.httpx, "Client", patched)
+    return said
+
+
+def test_the_client_on_this_computer_says_which_device_it_is(local_status):
+    assert local_client.local_pending_device("bowtie.example.com") == {"id": LAPTOP_ID, "public_key": LAPTOP_KEY}
+    assert local_status["asked"] == ["http://127.0.0.1:17133/organizations/states"]
+    assert local_status["options"][0]["trust_env"] is False  # never through a proxy
+
+
+@pytest.mark.parametrize("change", [
+    {"pending_entrypoints": ["https://other.example.org/"]},   # waiting on a different Controller
+    {"pending_entrypoints": []},
+    {"pending_device": None},                                  # not waiting for approval
+    {"pending_device": {"id": "../../user", "public_key": LAPTOP_KEY}},
+    {"pending_device": {"id": LAPTOP_ID, "public_key": "not a key"}},
+    {"pending_device": {"id": LAPTOP_ID}},
+])
+def test_an_answer_that_is_not_a_device_waiting_on_this_controller_is_ignored(local_status, change):
+    local_status["answer"] = {**_waiting_client(), **change}
+    assert local_client.local_pending_device("bowtie.example.com") is None
+
+
+def test_no_client_running_means_no_answer(local_status):
+    local_status["answer"] = None
+    assert local_client.local_pending_device("bowtie.example.com") is None
+    local_status["answer"], local_status["status"] = ["unexpected"], 200
+    assert local_client.local_pending_device("bowtie.example.com") is None
+    local_status["answer"], local_status["status"] = _waiting_client(), 503
+    assert local_client.local_pending_device("bowtie.example.com") is None
+
+
+def _this_computer_is(monkeypatch, device_id=LAPTOP_ID, key=LAPTOP_KEY):
+    asked = []
+    monkeypatch.setattr(local_client, "local_pending_device",
+                        lambda hostname: asked.append(hostname) or {"id": device_id, "public_key": key})
+    return asked
+
+
+def test_this_computer_is_found_by_the_id_and_key_its_client_reports(ctl, fake, live, monkeypatch):
+    asked = _this_computer_is(monkeypatch)
     found = local_client.find_this_device(ctl, live, wait_seconds=0)
     assert found["device"]["id"] == LAPTOP_ID
+    assert asked == [state.load(live)["hostname"]]  # only a client waiting on this Controller counts
     assert not [call for call in fake.calls if call[0] == "POST" and "login" not in call[1]]  # looking changes nothing
 
 
-def test_a_device_with_this_computers_name_but_another_key_is_not_ours(ctl, fake, live, monkeypatch):
-    # Someone else registered a device under this computer's name.
+def test_a_device_with_this_computers_name_but_another_identity_is_not_ours(ctl, fake, live, monkeypatch):
+    # Someone else registered a device under this computer's name. This computer's
+    # own client reports a different id, or the same id with a different key.
     monkeypatch.setattr(local_client.socket, "gethostname", lambda: "alice-laptop")
-    monkeypatch.setattr(local_client, "local_public_keys", lambda: {"b3RoZXIta2V5LW5vdC1vbi10aGUtY29udHJvbGxlcjAwMDA="})
+    _this_computer_is(monkeypatch, device_id="99999999-9999-4999-8999-999999999999")
     found = local_client.find_this_device(ctl, live, wait_seconds=0)
-    assert "device" not in found and "has not shown up" in found["reason"]
+    assert "device" not in found and "does not list this computer" in found["reason"]
+    _this_computer_is(monkeypatch, key="b3RoZXIta2V5LW5vdC1vbi10aGUtY29udHJvbGxlcjAwMDA=")
+    assert "device" not in local_client.find_this_device(ctl, live, wait_seconds=0)
 
 
-def test_without_a_readable_key_nothing_is_guessed(ctl, fake, live, monkeypatch):
+def test_without_a_waiting_client_nothing_is_guessed(ctl, fake, live, monkeypatch):
     monkeypatch.setattr(local_client.socket, "gethostname", lambda: "alice-laptop")
     found = local_client.find_this_device(ctl, live, wait_seconds=0)
-    assert "device" not in found and "could not read this computer's tunnel key" in found["reason"]
+    assert "device" not in found and "is not waiting for approval" in found["reason"]
     assert "web console" in found["next"]
 
 
 def test_a_controller_is_never_taken_for_this_computer(ctl, fake, live, monkeypatch):
     fake.devices[CONTROLLER_DEVICE_ID]["public_key"] = LAPTOP_KEY
-    fake.devices[LAPTOP_ID]["public_key"] = "x"
-    monkeypatch.setattr(local_client, "local_public_keys", lambda: {LAPTOP_KEY})
+    fake.devices[CONTROLLER_DEVICE_ID]["state"] = "pending"
+    _this_computer_is(monkeypatch, device_id=CONTROLLER_DEVICE_ID)
     assert "device" not in local_client.find_this_device(ctl, live, wait_seconds=0)
 
 
-def test_the_key_the_installer_reports_is_remembered_for_enrollment(mac, live, monkeypatch):
-    monkeypatch.setattr(local_client, "_run_elevated", lambda command: (True, f"BOWTIE_PUBLIC_KEY={LAPTOP_KEY}\n"))
-    assert local_client.install(live, "bowtie.example.com")["installed"] is True
-    assert state.load(live)["local_public_keys"] == [LAPTOP_KEY]
+def test_a_device_that_is_no_longer_waiting_is_not_offered_for_approval(ctl, fake, live, monkeypatch):
+    fake.devices[LAPTOP_ID]["state"] = "rejected"
+    _this_computer_is(monkeypatch)
+    assert "device" not in local_client.find_this_device(ctl, live, wait_seconds=0)

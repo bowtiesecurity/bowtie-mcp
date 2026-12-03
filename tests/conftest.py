@@ -32,10 +32,10 @@ def private_home(tmp_path, monkeypatch):
     """Never touch the real home folder or keychain from a test."""
     monkeypatch.setenv("BOWTIE_MCP_HOME", str(tmp_path / "home"))
     monkeypatch.setenv("BOWTIE_MCP_SECRETS", "file")
-    # A test never runs the Bowtie client that may be installed on this computer.
+    # A test never asks the Bowtie client that may be running on this computer.
     from bowtie_mcp import local_client
 
-    monkeypatch.setattr(local_client, "local_public_keys", lambda: set())
+    monkeypatch.setattr(local_client, "local_pending_device", lambda hostname: None)
 
 
 @pytest.fixture(autouse=True)

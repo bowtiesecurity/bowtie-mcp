@@ -134,8 +134,9 @@ def install_client(name: str, headless: bool = False) -> dict:
 def enroll_this_device(name: str, wait_seconds: int = 40) -> dict:
     """Find this computer on the controller and prepare its approval, so the
     tunnel can come up without anyone opening the web console. The computer
-    is recognised by its tunnel key, never by its name. Changes nothing:
-    returns a change_id for apply_change, to be used after the user agrees.
+    is recognised by the device id and tunnel key its own client reports,
+    never by its name. Changes nothing: returns a change_id for apply_change,
+    to be used after the user agrees.
     """
     conn = resolve(name)
     ctl = _app.controller_for(conn)
@@ -161,7 +162,7 @@ def enroll_this_device(name: str, wait_seconds: int = 40) -> dict:
         "device": label,
         "device_id": device_id,
         "operating_system": validate.display(device.get("device_os"), 40),
-        "recognised_by": "its tunnel key, which matches this computer's",
+        "recognised_by": "the device id and tunnel key this computer's own client reports",
         "assign_to": conn.signed_in_as,
     }
     return stage(

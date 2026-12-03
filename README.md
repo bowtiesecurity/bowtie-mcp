@@ -108,7 +108,7 @@ Anything that spends money or changes your network is two calls. The first chang
 |---|---|
 | `plan_deployment` lists every cloud resource, the cost and what Bowtie receives, and returns a `plan_id` | `apply_deployment` with that `plan_id` |
 | `propose_change` checks a whole set of rule changes and shows before and after | `apply_change` |
-| `enroll_this_device` finds this computer on the Controller by its tunnel key | `apply_change` |
+| `enroll_this_device` finds this computer on the Controller by the device id and key its own client reports | `apply_change` |
 | Any other write tool (`upsert_dns_config`, `upsert_user`, ...) returns a `change_id` and a preview | `apply_change` |
 
 So an MCP client can be told to allow everything except four tools, and ask you only for those: `apply_deployment`, `apply_change`, `destroy_deployment` and `install_client`. Agreeing to a plan covers what the plan lists, including the settings `deployment_status` makes when the new Controller first answers.
@@ -189,7 +189,7 @@ This listens on `127.0.0.1:8080` and serves Streamable HTTP at `http://127.0.0.1
 - Approval prompts are your MCP client's. The server binds each apply to exactly what was shown, but it cannot tell whether a person or the model answered.
 - No Azure. Linux client packages are x86_64 only.
 - A computer's client belongs to one organization. If it is already set up for another controller, `install_client` changes nothing and says so.
-- If these tools cannot read this computer's tunnel key, `enroll_this_device` approves nothing and asks you to approve the device in the Controller's web console.
+- If the client on this computer is not waiting for approval on the Controller, `enroll_this_device` approves nothing and asks you to approve the device in the Controller's web console.
 - The tool list is long (69). Clients that load every tool up front may need some switched off.
 
 ## Diagnostics

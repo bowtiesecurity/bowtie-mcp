@@ -16,7 +16,6 @@ import hashlib
 import os
 import platform
 import re
-import secrets
 import shlex
 import shutil
 import socket
@@ -26,6 +25,8 @@ import tempfile
 import time
 from importlib import resources
 from pathlib import Path
+
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -44,13 +45,10 @@ WINDOWS_SIGNER = "Bowtie Works, Inc."
 WINDOWS_ISSUER = "GlobalSign "
 LINUX_KEY_FINGERPRINT = "0E2427FFFF26F303A7B9C9C83748D6633E2FAB3A"
 
-_KEY_RE = re.compile(r"public key:\s*([A-Za-z0-9+/]{43}=)")
-_CLI_PLACES = (
-    "/usr/local/bin/bowtie-cli",
-    "/usr/bin/bowtie-cli",
-    "/opt/bowtie/bin/bowtie-cli",
-    "/Applications/Bowtie.app/Contents/MacOS/bowtie-cli",
-)
+_KEY_RE = re.compile(r"[A-Za-z0-9+/]{43}=")
+# The Bowtie client's own status interface. It listens on this computer only.
+LOCAL_STATUS = "http://127.0.0.1:17133/organizations/states"
+
 
 
 class ClientError(Exception):
@@ -392,28 +390,15 @@ if [ "$had" = 1 ]; then
   if [ "$kind" = pkg ]; then launchctl kickstart -k system/works.bowtie.bowtie-service
   else systemctl restart bowtie-service.service; fi
 fi
-cli=""
-for c in /usr/local/bin/bowtie-cli /usr/bin/bowtie-cli /opt/bowtie/bin/bowtie-cli /Applications/Bowtie.app/Contents/MacOS/bowtie-cli; do
-  if [ -x "$c" ]; then cli=$c; break; fi
-done
-if [ -n "$cli" ]; then
-  i=0
-  while [ "$i" -lt 20 ]; do
-    key=$("$cli" wg 2>/dev/null | sed -n 's/^ *public key: *//p' | head -n 1 || true)
-    if [ -n "$key" ]; then echo "BOWTIE_PUBLIC_KEY=$key"; break; fi
-    i=$((i + 1)); sleep 2
-  done
-fi
 """
 
 _WINDOWS_HELPER = r"""
 $ErrorActionPreference = 'Stop'
 function Plain($b) { [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b)) }
-$src = Plain('@SRC@'); $want = Plain('@WANT@'); $hostName = Plain('@HOST@'); $confName = Plain('@CONF@'); $token = Plain('@TOKEN@')
+$src = Plain('@SRC@'); $want = Plain('@WANT@'); $hostName = Plain('@HOST@'); $confName = Plain('@CONF@')
 if ($hostName -cnotmatch '^[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?$') { exit 64 }
 if ($confName -cnotmatch '^[a-z][a-z0-9-]{1,30}[a-z0-9]\.conf$') { exit 64 }
 if ($want -cnotmatch '^[0-9a-f]{64}$') { exit 64 }
-if ($token -cnotmatch '^[0-9a-f]{32}$') { exit 64 }
 $work = Join-Path $env:SystemRoot ('Temp\bowtie-install-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $work | Out-Null
 & icacls.exe $work /inheritance:r /grant '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' | Out-Null
@@ -433,21 +418,6 @@ try {
   $p = Start-Process msiexec.exe -ArgumentList '/i', ('"' + $msi + '"'), '/passive', '/norestart' -Wait -PassThru
   if ($p.ExitCode -ne 0) { exit $p.ExitCode }
   if ($had) { Restart-Service -Name bowtie -Force }
-  $cli = Get-ChildItem -LiteralPath (Join-Path $env:ProgramFiles 'Bowtie') -Filter 'bowtie-cli.exe' -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-  $key = $null
-  if ($cli) {
-    for ($i = 0; $i -lt 20 -and -not $key; $i++) {
-      $out = (& $cli.FullName wg 2>$null) -join "`n"
-      $m = [regex]::Match($out, 'public key:\s*([A-Za-z0-9+/]{43}=)')
-      if ($m.Success) { $key = $m.Groups[1].Value } else { Start-Sleep -Seconds 2 }
-    }
-  }
-  if ($key) {
-    $report = Join-Path $env:SystemRoot ('Temp\bowtie-mcp-' + $token + '.txt')
-    $fs = [IO.File]::Open($report, [IO.FileMode]::CreateNew)
-    $bytes = [Text.Encoding]::ASCII.GetBytes($key); $fs.Write($bytes, 0, $bytes.Length); $fs.Close()
-    & icacls.exe $report /grant '*S-1-5-32-545:R' | Out-Null
-  }
 } finally {
   Remove-Item -Recurse -Force -LiteralPath $work -ErrorAction SilentlyContinue
 }
@@ -459,11 +429,11 @@ def _b64(text: str) -> str:
     return base64.b64encode(text.encode()).decode()
 
 
-def _windows_command(path: Path, sha: str, conf_name: str, hostname: str, token: str) -> list[str]:
+def _windows_command(path: Path, sha: str, conf_name: str, hostname: str) -> list[str]:
     """The fixed helper with its values embedded as base64, which cannot
     break out of a quoted string, passed to PowerShell without a script file."""
     script = _WINDOWS_HELPER
-    values = (("@SRC@", str(path)), ("@WANT@", sha), ("@HOST@", hostname), ("@CONF@", conf_name), ("@TOKEN@", token),
+    values = (("@SRC@", str(path)), ("@WANT@", sha), ("@HOST@", hostname), ("@CONF@", conf_name),
               ("@SIGNER@", WINDOWS_SIGNER), ("@ISSUER@", WINDOWS_ISSUER))
     for mark, value in values:
         script = script.replace(mark, _b64(value))
@@ -567,9 +537,8 @@ def install(name: str, hostname: str, headless: bool = False) -> dict:
         sha = _file_sha256(path)
         if sha != package["sha256"]:
             raise ClientError("The installer changed after it was downloaded. Nothing was installed.")
-        token = secrets.token_hex(16)
         if want["type"] == "msi":
-            command = _windows_command(path, sha, f"{name}.conf", hostname, token)
+            command = _windows_command(path, sha, f"{name}.conf", hostname)
         else:
             command = _unix_command(want["type"], path, sha, f"{name}.conf", hostname)
         result = {
@@ -593,9 +562,6 @@ def install(name: str, hostname: str, headless: bool = False) -> dict:
             ),
         )
         return result
-    keys = set(_KEY_RE.findall(output.replace("BOWTIE_PUBLIC_KEY=", "public key: ")))
-    keys |= _windows_report(token) | local_public_keys()
-    _remember_keys(name, keys)
     result.update(installed=True, next=f"Call enroll_this_device('{name}') to approve this computer.")
     return result
 
@@ -603,40 +569,35 @@ def install(name: str, hostname: str, headless: bool = False) -> dict:
 # -- which device on the Controller is this computer ---------------------------------
 
 
-def _windows_report(token: str) -> set[str]:
-    if platform.system() != "Windows":
-        return set()
-    report = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "Temp" / f"bowtie-mcp-{token}.txt"
+def local_pending_device(hostname: str) -> dict | None:
+    """What the Bowtie client on this computer says about itself while it
+    waits for approval on `hostname`: the device id the Controller gave it and
+    its tunnel public key. None when the client is not running, is not waiting
+    for approval, or is waiting on a different Controller.
+
+    The client answers on a loopback port, so this is its own account of
+    itself and nothing a remote party can influence."""
     try:
-        return set(_KEY_RE.findall("public key: " + report.read_text().strip()))
-    except OSError:
-        return set()
-
-
-def local_public_keys() -> set[str]:
-    """The tunnel public keys of this computer's client, as the client itself
-    reports them. Empty when that needs rights this process does not have."""
-    places = [shutil.which("bowtie-cli"), *_CLI_PLACES]
-    if platform.system() == "Windows":
-        root = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Bowtie"
-        places += [str(p) for p in root.rglob("bowtie-cli.exe")] if root.is_dir() else []
-    for place in places:
-        if not place or not Path(place).is_file():
-            continue
-        try:
-            done = subprocess.run([place, "wg"], capture_output=True, text=True, timeout=30)
-        except (OSError, subprocess.TimeoutExpired):
-            continue
-        return set(_KEY_RE.findall(done.stdout))
-    return set()
-
-
-def _remember_keys(name: str, keys: set[str]) -> None:
-    if not keys or not state.exists(name):
-        return
-    dep = state.load(name)
-    dep["local_public_keys"] = sorted(set(dep.get("local_public_keys", [])) | keys)
-    state.save(name, dep)
+        with httpx.Client(timeout=5, trust_env=False) as http:
+            resp = http.get(LOCAL_STATUS)
+        data = resp.json() if resp.status_code == 200 else None
+    except (httpx.HTTPError, ValueError):
+        return None
+    device = data.get("pending_device") if isinstance(data, dict) else None
+    if not isinstance(device, dict):
+        return None
+    waiting_on = set()
+    for entry in data.get("pending_entrypoints") or []:
+        with contextlib.suppress(ValueError):
+            waiting_on.add((urlsplit(str(entry)).hostname or "").lower())
+    key = str(device.get("public_key") or "")
+    try:
+        device_id = validate.object_id(device.get("id"), "device id")
+    except validate.Invalid:
+        return None
+    if hostname.lower() not in waiting_on or not _KEY_RE.fullmatch(key):
+        return None
+    return {"id": device_id, "public_key": key}
 
 
 def _is_controller(device: dict) -> bool:
@@ -644,40 +605,45 @@ def _is_controller(device: dict) -> bool:
 
 
 def find_this_device(ctl: Controller, name: str, wait_seconds: int = 40) -> dict:
-    """The device on the Controller whose tunnel key is this computer's key.
+    """The device on the Controller that is this computer.
 
-    A name is not proof: anyone can register a device under any name. The key
-    is, because only this computer's client holds the matching private key."""
+    A name is not proof: anyone can register a device under any name. So the
+    client on this computer is asked which device it is, and the Controller
+    must hold a waiting device with that same id and tunnel key."""
+    hostname = validate.hostname(state.load(name)["hostname"])
     deadline = time.monotonic() + max(0, min(wait_seconds, 50))
-    stored = set(state.load(name).get("local_public_keys", [])) if state.exists(name) else set()
     while True:
-        keys = stored | local_public_keys()
-        devices = (ctl.get("/device") or {}).get("devices") or {}
-        matches = [
-            d for d in devices.values()
-            if isinstance(d, dict) and d.get("public_key") in keys and keys and not _is_controller(d)
-        ]
-        if matches or time.monotonic() >= deadline:
+        mine = local_pending_device(hostname)
+        if mine:
+            devices = (ctl.get("/device") or {}).get("devices") or {}
+            device = devices.get(mine["id"])
+            if (
+                isinstance(device, dict)
+                and device.get("public_key") == mine["public_key"]
+                and device.get("state") == "pending"
+                and not _is_controller(device)
+            ):
+                return {"device": device}
+        if time.monotonic() >= deadline:
             break
         time.sleep(4)
-    if len(matches) == 1:
-        _remember_keys(name, keys)
-        return {"device": matches[0]}
-    if not keys:
+    if not mine:
         return {
             "reason": (
-                "These tools could not read this computer's tunnel key, so they cannot tell which "
-                "device on the Controller is this computer. Nothing was approved."
+                f"The Bowtie client on this computer is not waiting for approval on {hostname}, so "
+                "these tools cannot tell which device on the Controller is this computer. Nothing "
+                "was approved."
             ),
             "next": (
-                "Ask the user to approve this computer in the Controller's web console, where they "
-                "can see it, or to run `bowtie-mcp install-client` again from their own terminal."
+                "If install_client has only just finished, call enroll_this_device again in a "
+                "minute. If this computer is already connected, nothing needs doing. Otherwise ask "
+                "the user to approve it in the Controller's web console, where they can see it."
             ),
         }
     return {
         "reason": (
-            "This computer has not shown up on the Controller yet. The client may still be "
-            "starting, or it may be waiting for a sign-in in its own window."
+            "The Controller does not list this computer as waiting for approval under the id and "
+            "key its client reports. Nothing was approved."
         ),
         "next": "Call enroll_this_device again in a minute.",
     }

@@ -209,17 +209,17 @@ def test_a_new_credential_gets_a_new_session(monkeypatch):
 # -- this computer -----------------------------------------------------------------------
 
 
-def test_enrolling_this_computer_takes_a_yes_and_goes_by_its_key(wired, fake, monkeypatch):
+def test_enrolling_this_computer_takes_a_yes_and_goes_by_what_its_client_reports(wired, fake, monkeypatch):
     from bowtie_mcp import server
 
-    monkeypatch.setattr(local_client, "local_public_keys", lambda: {LAPTOP_KEY})
+    monkeypatch.setattr(local_client, "local_pending_device", lambda hostname: {"id": LAPTOP_ID, "public_key": LAPTOP_KEY})
     client = AsyncMock(spec=BowtieClient)
     client.get_device.return_value = fake.devices[LAPTOP_ID]
     monkeypatch.setattr(server, "_get_client", lambda c=None: client)
 
     staged = _call("enroll_this_device", {"name": wired, "wait_seconds": 0})
     assert staged["nothing_changed_yet"] is True
-    assert staged["would_do"][0]["details"]["recognised_by"].startswith("its tunnel key")
+    assert "own client reports" in staged["would_do"][0]["details"]["recognised_by"]
     assert fake.devices[LAPTOP_ID]["state"] == "pending"
     client.change_device_state.assert_not_called()
 
