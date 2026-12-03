@@ -8,6 +8,7 @@ even if the local state file is lost.
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 import time
@@ -190,20 +191,33 @@ def plan_lines(dep: dict) -> list[str]:
     ]
 
 
+# Names Google Cloud gives resources, zones and regions. Anything else never reaches a request path.
+_NAME = re.compile(r"[a-z]([-a-z0-9]{0,61}[a-z0-9])?")
+
+# How long resolvers may keep answering with a record after it is removed.
+RECORD_TTL = 60
+
+
+def _id(dep_id: str | None) -> str:
+    """A resource is this deployment's only by its random id. A name is never
+    enough: two computers can pick the same one."""
+    if not dep_id or not re.fullmatch(r"[0-9a-f]{32}", dep_id):
+        raise GcpError("This deployment has no id of its own, so nothing was looked up, created or removed.")
+    return dep_id
+
+
 def _resource(name: str, dep_id: str | None = None) -> str:
-    """Deployments made before ids existed keep their plain name."""
-    return f"bowtie-{name}-{dep_id[:8]}" if dep_id else f"bowtie-{name}"
+    return f"bowtie-{name}-{_id(dep_id)[:8]}"
 
 
 def _mark(name: str, dep_id: str | None) -> str:
-    return f"Bowtie controller {name}" + (f" [{ID_LABEL}={dep_id}]" if dep_id else "")
+    return f"Bowtie controller {name} [{ID_LABEL}={_id(dep_id)}]"
 
 
 def _ours(resource: dict, name: str, dep_id: str | None) -> bool:
     """True if this resource was made for this deployment."""
     if "labels" in resource or resource.get("kind", "").endswith("#instance"):
-        labels = resource.get("labels") or {}
-        return labels.get(ID_LABEL) == dep_id if dep_id else labels.get(LABEL) == name
+        return (resource.get("labels") or {}).get(ID_LABEL) == _id(dep_id)
     return str(resource.get("description", "")).startswith(_mark(name, dep_id))
 
 
@@ -269,9 +283,15 @@ def create_record(gcp: Gcp, zone_id: str, hostname: str, ip: str) -> bool:
             "left alone. Remove that record or choose another hostname, then apply again."
         )
     # An addition with no deletion is refused by Cloud DNS if a record appeared in the meantime.
-    change = {"additions": [{"name": fqdn, "type": "A", "ttl": 60, "rrdatas": [ip]}]}
+    change = {"additions": [{"name": fqdn, "type": "A", "ttl": RECORD_TTL, "rrdatas": [ip]}]}
     gcp.call("POST", f"{DNS}/projects/{gcp.project}/managedZones/{zone_id}/changes", change)
     return True
+
+
+def record_values(gcp: Gcp, zone_id: str, hostname: str) -> list[str] | None:
+    """What the zone itself answers for the name, or None if it has no A record."""
+    existing = _rrset(gcp, zone_id, hostname)
+    return list(existing.get("rrdatas") or []) if existing else None
 
 
 def delete_record(gcp: Gcp, zone_id: str, hostname: str, ip: str) -> bool:
@@ -323,7 +343,7 @@ def launch(
             {
                 "name": resource,
                 "machineType": f"zones/{zone}/machineTypes/{instance_type}",
-                "labels": {LABEL: name, **({ID_LABEL: dep_id} if dep_id else {})},
+                "labels": {LABEL: name, ID_LABEL: _id(dep_id)},
                 "tags": {"items": [firewall_id]},
                 "disks": [
                     {
@@ -360,12 +380,31 @@ def console_output(gcp: Gcp, name: str, instance_id: str, dep_id: str | None = N
     return out.get("contents", "")
 
 
+def leftovers(gcp: Gcp, dep: dict) -> list[str]:
+    """Which of the exact resources named in a deployment record still exist.
+    Only looks."""
+    left = []
+    zone = (dep.get("network") or {}).get("zone")
+    instance = dep.get("instance_id")
+    if instance and zone and _NAME.fullmatch(str(instance)) and _NAME.fullmatch(str(zone)):
+        if gcp.call("GET", f"{gcp.base}/zones/{zone}/instances/{instance}", ok_missing=True):
+            left.append(f"instance {instance} in {zone}")
+    address = (dep.get("address") or {}).get("id")
+    if address and _NAME.fullmatch(str(address)):
+        if gcp.call("GET", f"{gcp.base}/regions/{gcp.region}/addresses/{address}", ok_missing=True):
+            left.append(f"address {address}")
+    firewall = dep.get("firewall")
+    if firewall and _NAME.fullmatch(str(firewall)):
+        if gcp.call("GET", f"{gcp.base}/global/firewalls/{firewall}", ok_missing=True):
+            left.append(f"firewall rule {firewall}")
+    return left
+
+
 def destroy(
-    gcp: Gcp, name: str, dns: dict | None = None, dep_id: str | None = None, zone: str | None = None
+    gcp: Gcp, name: str, dep_id: str | None = None, zone: str | None = None, before_release=None
 ) -> list[str]:
     """Remove what this deployment created, after checking each resource is
-    its own. The DNS record goes first, and only if this deployment created
-    it, so the name never points at an address that has been given up."""
+    its own. `before_release` is called just before the address is given up."""
     removed: list[str] = []
     resource = _resource(name, dep_id)
     address_url = f"{gcp.base}/regions/{gcp.region}/addresses/{resource}"
@@ -373,16 +412,14 @@ def destroy(
     if address and not _ours(address, name, dep_id):
         address = None
 
-    if address and dns and dns.get("zone_id") and dns.get("created"):
-        if delete_record(gcp, dns["zone_id"], dns["hostname"], address["address"]):
-            removed.append(f"DNS record {dns['hostname']}")
-
     instance = _find_instance(gcp, name, dep_id, zone)
     if instance:
         gcp.wait(gcp.call("DELETE", instance["selfLink"]))
         removed.append(f"instance {instance['name']}")
 
     if address:
+        if before_release:
+            before_release()
         for attempt in range(12):
             try:
                 gcp.wait(gcp.call("DELETE", address_url))

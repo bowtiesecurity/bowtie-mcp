@@ -29,6 +29,10 @@ class StateError(Exception):
     pass
 
 
+class Busy(StateError):
+    """Another operation holds the deployment."""
+
+
 # -- the folder -------------------------------------------------------------
 
 
@@ -135,6 +139,46 @@ def _locked():
                 os.lseek(fd, 0, os.SEEK_SET)
                 msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
         os.close(fd)
+
+
+@contextlib.contextmanager
+def deployment_lock(name: str):
+    """One operation at a time on a deployment, across threads and processes.
+    Planning, applying, following and removing a deployment each read its
+    record, act in the cloud and write the record back; two of them at once
+    could act on the same stale record. An operation that finds another one
+    under way does not wait for it: it says so."""
+    path = _side_file(name, "lock")
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    held = False
+    try:
+        try:
+            if _POSIX:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            else:
+                import msvcrt
+
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            held = True
+        except OSError:
+            raise Busy(
+                f"Another operation on deployment '{name}' is still running. Nothing was done; "
+                "try again when it has finished."
+            ) from None
+        yield
+    finally:
+        if held and not _POSIX:
+            import msvcrt
+
+            with contextlib.suppress(OSError):
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        os.close(fd)
+        if held and not _path(name).exists():
+            with contextlib.suppress(OSError):
+                path.unlink()
 
 
 def exists(name: str) -> bool:

@@ -290,7 +290,7 @@ def test_bowtie_direct_and_a_hostname_cannot_both_be_given():
         deploy.plan("x-1", "aws", "a@example.com", bowtie_direct=True, org_name="Acme, Inc.")
 
 
-def test_the_whole_bowtie_direct_path_in_order(direct, fake):
+def test_the_whole_bowtie_direct_path_in_order(direct, fake, monkeypatch):
     cloud, world = direct
     status = deploy.apply("acme", state.load("acme")["plan_id"])
     assert status["phase"] == "wizard_key"
@@ -336,10 +336,11 @@ def test_the_whole_bowtie_direct_path_in_order(direct, fake):
                                    "nic": ["ens5", "172.31.5.9/20"], "site_range": "172.31.0.0/16"}
 
     # the name stays in Bowtie's DNS, so removal stops until the user accepts that
+    monkeypatch.setattr(deploy, "_points_at", lambda host, ip: "yes")
     blocked = deploy.destroy("acme", "acme")
     assert blocked["removed"] == [] and "Only Bowtie can remove a bowtie.direct name" in blocked["blocked"]
     result = deploy.destroy("acme", "acme", accept_dangling_dns=True)
-    assert "bt0.acme-rockets-4821.bowtie.direct still points at" in result["still_there"]
+    assert "bt0.acme-rockets-4821.bowtie.direct may still point at" in result["still_there"]
 
 
 def test_a_repeated_step_never_resends_the_org_name(direct):

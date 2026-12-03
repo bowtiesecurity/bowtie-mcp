@@ -142,23 +142,34 @@ def estimate(instance_type: str) -> str:
     return f"about ${total:.2f} an hour (roughly ${monthly:.0f} a month) at US list prices"
 
 
+# How long resolvers may keep answering with a record after it is removed.
+RECORD_TTL = 60
+
+
+def _id(dep_id: str | None) -> str:
+    """A resource is this deployment's only by its random id. A name is never
+    enough: two computers can pick the same one."""
+    if not dep_id or not re.fullmatch(r"[0-9a-f]{32}", dep_id):
+        raise AwsError("This deployment has no id of its own, so nothing was looked up, created or removed.")
+    return dep_id
+
+
 def _tags(name: str, kind: str, dep_id: str | None) -> list[dict]:
-    tags = [{"Key": TAG_KEY, "Value": name}, {"Key": "Name", "Value": f"bowtie-{name}"}]
-    if dep_id:
-        tags.append({"Key": ID_TAG, "Value": dep_id})
+    tags = [
+        {"Key": TAG_KEY, "Value": name},
+        {"Key": "Name", "Value": f"bowtie-{name}"},
+        {"Key": ID_TAG, "Value": _id(dep_id)},
+    ]
     return [{"ResourceType": kind, "Tags": tags}]
 
 
 def _tag_filter(name: str, dep_id: str | None) -> dict:
-    """Deployments made before ids existed are still matched by name."""
-    if dep_id:
-        return {"Name": f"tag:{ID_TAG}", "Values": [dep_id]}
-    return {"Name": f"tag:{TAG_KEY}", "Values": [name]}
+    return {"Name": f"tag:{ID_TAG}", "Values": [_id(dep_id)]}
 
 
 def _ours(resource: dict, name: str, dep_id: str | None) -> bool:
     tags = {t["Key"]: t["Value"] for t in resource.get("Tags") or resource.get("TagSet") or []}
-    return tags.get(ID_TAG) == dep_id if dep_id else tags.get(TAG_KEY) == name
+    return tags.get(ID_TAG) == _id(dep_id)
 
 
 def plan_lines(dep: dict) -> list[str]:
@@ -177,7 +188,7 @@ def ensure_firewall(sess: boto3.Session, name: str, net: dict, dep_id: str | Non
     if found:
         return found[0]["GroupId"]
     group_id = ec2.create_security_group(
-        GroupName=f"bowtie-{name}-{dep_id[:8]}" if dep_id else f"bowtie-{name}",
+        GroupName=f"bowtie-{name}-{_id(dep_id)[:8]}",
         Description=f"Bowtie controller {name}: HTTPS, tunnel and certificate checks",
         VpcId=vpc_id,
         TagSpecifications=_tags(name, "security-group", dep_id),
@@ -241,7 +252,7 @@ def create_record(sess: boto3.Session, zone_id: str, hostname: str, ip: str) -> 
                         "ResourceRecordSet": {
                             "Name": hostname,
                             "Type": "A",
-                            "TTL": 60,
+                            "TTL": RECORD_TTL,
                             "ResourceRecords": [{"Value": ip}],
                         },
                     }
@@ -254,6 +265,12 @@ def create_record(sess: boto3.Session, zone_id: str, hostname: str, ip: str) -> 
         Id=change["Id"], WaiterConfig={"Delay": 5, "MaxAttempts": 24}
     )
     return True
+
+
+def record_values(sess: boto3.Session, zone_id: str, hostname: str) -> list[str] | None:
+    """What the zone itself answers for the name, or None if it has no A record."""
+    record = _record(sess.client("route53"), zone_id, hostname)
+    return [r["Value"] for r in record.get("ResourceRecords", [])] if record else None
 
 
 def delete_record(sess: boto3.Session, zone_id: str, hostname: str, ip: str) -> bool:
@@ -315,6 +332,9 @@ def launch(
             MaxCount=1,
             NetworkInterfaces=[{"NetworkInterfaceId": interface_id, "DeviceIndex": 0}],
             UserData=user_data,
+            # The same token always names the same instance, so asking twice
+            # cannot start two.
+            ClientToken=f"bowtie-{_id(dep_id)}",
             BlockDeviceMappings=[
                 {
                     "DeviceName": image["root_device"],
@@ -354,20 +374,43 @@ def console_output(
         return raw
 
 
+def _exists(call, **wanted) -> bool:
+    try:
+        found = call(**wanted)
+    except ClientError as exc:
+        if "NotFound" in exc.response["Error"]["Code"]:
+            return False
+        raise
+    return any(found.get(key) for key in ("Reservations", "Addresses", "SecurityGroups"))
+
+
+def leftovers(sess: boto3.Session, dep: dict) -> list[str]:
+    """Which of the exact resources named in a deployment record still exist.
+    Only looks."""
+    ec2 = sess.client("ec2")
+    left = []
+    instance_id = dep.get("instance_id")
+    if instance_id and _exists(
+        ec2.describe_instances, InstanceIds=[instance_id],
+        Filters=[{"Name": "instance-state-name", "Values": ["pending", "running", "stopping", "stopped"]}],
+    ):
+        left.append(f"instance {instance_id}")
+    address = dep.get("address") or {}
+    if address.get("id") and _exists(ec2.describe_addresses, AllocationIds=[address["id"]]):
+        left.append(f"address {address.get('ip')} ({address['id']})")
+    if dep.get("firewall") and _exists(ec2.describe_security_groups, GroupIds=[dep["firewall"]]):
+        left.append(f"security group {dep['firewall']}")
+    return left
+
+
 def destroy(
-    sess: boto3.Session, name: str, dns: dict | None = None, dep_id: str | None = None, zone: str | None = None
+    sess: boto3.Session, name: str, dep_id: str | None = None, zone: str | None = None, before_release=None
 ) -> list[str]:
     """Remove what this deployment created: the resources carrying its own
-    tag. The DNS record goes first, and only if this deployment created it,
-    so the name never points at an address that has been given up."""
+    id. `before_release` is called just before the address is given up."""
     ec2 = sess.client("ec2")
     removed: list[str] = []
     addresses = ec2.describe_addresses(Filters=[_tag_filter(name, dep_id)])["Addresses"]
-
-    if dns and dns.get("zone_id") and dns.get("created"):
-        for address in addresses:
-            if delete_record(sess, dns["zone_id"], dns["hostname"], address["PublicIp"]):
-                removed.append(f"DNS record {dns['hostname']}")
 
     instance = find_instance(sess, name, dep_id)
     if instance:
@@ -380,6 +423,8 @@ def destroy(
     for address in addresses:
         if not _ours(address, name, dep_id):
             continue
+        if before_release:
+            before_release()
         if address.get("AssociationId"):
             ec2.disassociate_address(AssociationId=address["AssociationId"])
         ec2.release_address(AllocationId=address["AllocationId"])

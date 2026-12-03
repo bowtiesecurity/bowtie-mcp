@@ -55,9 +55,20 @@ def _connect(dep: dict):
     return cloud, ctx
 
 
+OLD_RECORD = (
+    "This deployment was made by version 0.2.0, which told its cloud resources apart by name alone. "
+    "A name does not prove they are this deployment's, so these tools look at them but create, "
+    "change and remove nothing for it."
+)
+
+
 def _ids(dep: dict) -> dict:
-    """What tells this deployment's cloud resources from any other's."""
-    return {"dep_id": dep.get("deployment_id"), "zone": (dep.get("network") or {}).get("zone")}
+    """What tells this deployment's cloud resources from any other's: an id
+    made at random when it was planned. A record without one gets no cloud
+    changes at all."""
+    if not dep.get("deployment_id"):
+        raise DeployError(OLD_RECORD + " Remove its resources in the cloud console, then call destroy_deployment.")
+    return {"dep_id": dep["deployment_id"], "zone": (dep.get("network") or {}).get("zone")}
 
 
 def controller_for(name: str) -> Controller:
@@ -108,6 +119,27 @@ def plan(
     state.check_name(name)
     if name.startswith("env-"):
         raise DeployError('Deployment names cannot start with "env-"; pick another name.')
+    with state.deployment_lock(name):
+        return _plan(
+            name, cloud_name, admin_email, hostname, region, instance_type, subnet, cloud_account,
+            telemetry, starter_access, bowtie_direct, org_name,
+        )
+
+
+def _plan(
+    name: str,
+    cloud_name: str,
+    admin_email: str,
+    hostname: str | None,
+    region: str | None,
+    instance_type: str | None,
+    subnet: str | None,
+    cloud_account: str | None,
+    telemetry: bool,
+    starter_access: bool,
+    bowtie_direct: bool,
+    org_name: str | None,
+) -> dict:
     cloud = _provider(cloud_name)
     if not EMAIL_RE.match(admin_email or ""):
         raise DeployError("admin_email must be an email address; it becomes the first admin's sign-in.")
@@ -267,19 +299,32 @@ def _disclosure(dep: dict) -> list[str]:
 
 
 def apply(name: str, plan_id: str) -> dict:
+    with state.deployment_lock(name):
+        return _apply(name, plan_id)
+
+
+def _apply(name: str, plan_id: str) -> dict:
     dep = state.load(name)
     if dep["phase"] == "ready":
-        return status(name)
+        return _status(name)
+    # Every call needs the id of the plan the user agreed to, a retry included.
+    approved = dep.get("plan_id") if dep["phase"] == "planned" else dep.get("applied_plan")
+    if not approved or not secrets.compare_digest(str(plan_id), str(approved)):
+        raise DeployError(
+            "That is not the id of the current plan for this deployment. Show the user the "
+            "current plan (plan_deployment) and apply that one."
+        )
+    dep_id = _ids(dep)["dep_id"]
+    if dep["phase"] not in ("planned", "applying"):
+        return _status(name)
     if dep["phase"] == "planned":
-        if not secrets.compare_digest(str(plan_id), str(dep.get("plan_id", ""))):
-            raise DeployError(
-                "That is not the id of the current plan for this deployment. Show the user the "
-                "current plan (plan_deployment) and apply that one."
-            )
+        # Claimed before anything is created. From here a new plan cannot
+        # take this one's place, and whatever is created is recorded under
+        # it as it is made, so an interrupted apply can be finished or removed.
         dep["applied_plan"] = dep["plan_id"]
+        dep["phase"] = "applying"
         state.save(name, dep)
     cloud, ctx = _connect(dep)
-    dep_id = dep.get("deployment_id")
 
     if "firewall" not in dep:
         dep["firewall"] = cloud.ensure_firewall(ctx, name, dep["network"], dep_id)
@@ -291,19 +336,18 @@ def apply(name: str, plan_id: str) -> dict:
         state.set_secret(name, "admin_password", cloudinit.new_password())
 
     if dep["naming"] == "bowtie_direct":
-        if dep["phase"] == "planned":
-            _launch(name, dep, cloudinit.wizard(), "wizard_key")
-        return status(name)
+        _launch(name, dep, cloudinit.wizard(), "wizard_key")
+        return _status(name)
 
     if dep["dns"] and "created" not in dep["dns"]:
         # False when a record already pointed here: it is the user's, and stays theirs.
         dep["dns"]["created"] = cloud.create_record(
             ctx, dep["dns"]["zone_id"], dep["hostname"], dep["address"]["ip"]
         )
-    if dep["phase"] == "planned":
-        dep["phase"] = "awaiting_dns"
+        state.save(name, dep)
+    dep["phase"] = "awaiting_dns"
     state.save(name, dep)
-    return status(name)
+    return _status(name)
 
 
 def _resolves_to(hostname: str, ip: str) -> bool:
@@ -312,6 +356,19 @@ def _resolves_to(hostname: str, ip: str) -> bool:
     except OSError:
         return False
     return found == {ip}
+
+
+def _points_at(hostname: str, ip: str) -> str:
+    """Whether the name still leads to the address: "yes", "no", or "unknown"
+    when the lookup itself failed. One address among several counts."""
+    try:
+        found = {info[4][0] for info in socket.getaddrinfo(hostname, 443, socket.AF_INET)}
+    except socket.gaierror as exc:
+        gone = {socket.EAI_NONAME, getattr(socket, "EAI_NODATA", socket.EAI_NONAME)}
+        return "no" if exc.errno in gone else "unknown"
+    except OSError:
+        return "unknown"
+    return "yes" if ip in found else "no"
 
 
 def _launch(name: str, dep: dict, user_data: str | None = None, phase: str = "booting") -> None:
@@ -323,7 +380,7 @@ def _launch(name: str, dep: dict, user_data: str | None = None, phase: str = "bo
     cloud, ctx = _connect(dep)
     dep["instance_id"] = cloud.launch(
         ctx, name, dep["image"], dep["network"], dep["firewall"], dep["address"],
-        dep["instance_type"], user_data, dep.get("deployment_id"),
+        dep["instance_type"], user_data, _ids(dep)["dep_id"],
     )
     dep["phase"] = phase
     dep["launched_at"] = int(time.time())
@@ -454,6 +511,11 @@ def _advance(name: str, dep: dict) -> None:
 def status(name: str, wait_seconds: int = 0) -> dict:
     """Report where a deployment stands, moving it forward when possible.
     Waits up to `wait_seconds` for the phase to change."""
+    with state.deployment_lock(name):
+        return _status(name, wait_seconds)
+
+
+def _status(name: str, wait_seconds: int = 0) -> dict:
     dep = state.load(name)
     deadline = time.monotonic() + max(0, min(wait_seconds, 50))
     while True:
@@ -480,6 +542,11 @@ def _describe_status(dep: dict, problem: str | None = None) -> dict:
     phase = dep["phase"]
     if phase == "planned":
         out["next"] = "Nothing exists yet. Show the user the plan (plan_deployment), then apply it with its plan_id."
+    elif phase == "applying":
+        out["next"] = (
+            "Creating the cloud resources did not finish. Call apply_deployment again with the same "
+            "plan_id to finish it, or destroy_deployment to remove what was created."
+        )
     elif phase == "awaiting_dns":
         out["address"] = dep["address"]["ip"]
         out["next"] = (
@@ -550,47 +617,92 @@ def console_tail(name: str, lines: int = 40) -> dict:
 def destroy(name: str, confirm_name: str, accept_dangling_dns: bool = False) -> dict:
     if confirm_name != name:
         raise DeployError("confirm_name must repeat the deployment name exactly.")
+    with state.deployment_lock(name):
+        return _destroy(name, accept_dangling_dns)
+
+
+def _whose_dns(dep: dict) -> str:
+    if dep.get("naming") == "bowtie_direct":
+        return "Only Bowtie can remove a bowtie.direct name; ask Bowtie support."
+    return "Delete that record where the domain is hosted first."
+
+
+def _destroy(name: str, accept_dangling_dns: bool) -> dict:
     dep = state.load(name)
     if dep.get("cloud") == "existing":
         state.delete(name)
         return {"deployment": name, "removed": ["the stored sign-in; the controller itself was not touched"]}
-    if dep.get("phase") == "planned" and "firewall" not in dep and "address" not in dep:
-        # A plan that was never applied created nothing, so nothing is looked for.
+    if dep.get("phase") == "planned":
+        # Applying a plan moves it out of this phase before anything is
+        # created, so a plan still here made nothing and nothing is looked for.
         state.delete(name)
         return {"deployment": name, "removed": ["the plan; nothing had been created in the cloud"]}
+    cloud, ctx = _connect(dep)
+    if not dep.get("deployment_id"):
+        left = cloud.leftovers(ctx, dep)
+        if left:
+            return {
+                "deployment": name,
+                "removed": [],
+                "still_there": left,
+                "blocked": (
+                    OLD_RECORD + " Remove what is listed under still_there in the cloud console, "
+                    "after checking it is this deployment's, then call destroy_deployment again."
+                ),
+            }
+        state.delete(name)
+        return {"deployment": name, "removed": ["this computer's record of it; its cloud resources were already gone"]}
 
     hostname = dep.get("hostname")
     address = (dep.get("address") or {}).get("ip")
-    ours = bool((dep.get("dns") or {}).get("created"))
-    dangling = bool(hostname and address and not ours and _resolves_to(hostname, address))
-    if dangling and not accept_dangling_dns:
-        whose = (
-            "Only Bowtie can remove a bowtie.direct name; ask Bowtie support."
-            if dep.get("naming") == "bowtie_direct"
-            else "Delete that record where the domain is hosted first."
+    dns = dep.get("dns") or {}
+    removed: list[str] = []
+    pointing = "no"
+    if hostname and address:
+        if dns.get("zone_id") and (dns.get("created") or dns.get("removed_at")):
+            # Our own record: take it away, then ask the zone itself, which
+            # no resolver's cache can contradict.
+            if dns.get("created") and cloud.delete_record(ctx, dns["zone_id"], hostname, address):
+                removed.append(f"DNS record {hostname}")
+                dns["created"], dns["removed_at"] = False, int(time.time())
+                dep["dns"] = dns
+                state.save(name, dep)
+            values = cloud.record_values(ctx, dns["zone_id"], hostname)
+            pointing = "yes" if values and address in values else "no"
+        else:
+            pointing = _points_at(hostname, address)
+    if pointing != "no" and not accept_dangling_dns:
+        seen = (
+            f"{hostname} still points at this deployment's address ({address})"
+            if pointing == "yes"
+            else f"whether {hostname} still points at this deployment's address ({address}) could not be checked"
         )
         return {
             "deployment": name,
-            "removed": [],
+            "removed": removed,
             "blocked": (
-                f"{hostname} still points at this deployment's address ({address}), and these tools "
-                f"did not create that DNS record. Giving the address up now would leave the name "
-                f"pointing at an address someone else could be given. {whose} To remove the "
-                "deployment anyway, call destroy_deployment again with accept_dangling_dns=true "
-                "after the user agrees to that."
+                f"Nothing in the cloud was removed: {seen}, and these tools cannot remove that DNS "
+                "record. Giving the address up now could leave the name pointing at an address "
+                f"someone else is given. {_whose_dns(dep)} To remove the deployment anyway, call "
+                "destroy_deployment again with accept_dangling_dns=true after the user agrees to that."
             ),
         }
 
-    cloud, ctx = _connect(dep)
-    removed = cloud.destroy(ctx, name, dep.get("dns"), **_ids(dep))
+    def before_release() -> None:
+        # Resolvers may answer with the removed record for a little longer.
+        # The address is kept until they cannot.
+        if dns.get("removed_at"):
+            time.sleep(max(0.0, dns["removed_at"] + cloud.RECORD_TTL - time.time()))
+
+    removed += cloud.destroy(ctx, name, before_release=before_release, **_ids(dep))
     state.delete(name)
     out = {
         "deployment": name,
         "removed": (removed or ["nothing was running"]) + ["this computer's record of it and the stored admin sign-in"],
     }
-    if dangling:
+    if pointing != "no":
         out["still_there"] = (
-            f"{hostname} still points at {address}, an address you no longer hold. "
+            f"{hostname} may still point at {address}, an address you no longer hold. "
             + (
                 "Only Bowtie can remove it; ask Bowtie support."
                 if dep.get("naming") == "bowtie_direct"

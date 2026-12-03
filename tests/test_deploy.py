@@ -15,6 +15,7 @@ class FakeCloud:
     DEFAULT_TYPE = "t3.medium"
     DISK_GB = 50
     DNS_SERVICE = "Route 53"
+    RECORD_TTL = 0
 
     def __init__(self, zone=None):
         self.zone = zone
@@ -24,6 +25,9 @@ class FakeCloud:
         self.account = "123456789012"
         self.existing_record = None
         self.console = ""
+        self.records: dict = {}  # what the zone itself answers
+        self.left: list = []
+        self.fail_on = None
 
     def connect(self, region, account=None):
         return {"region": region or "us-west-2", "account": account}
@@ -48,11 +52,15 @@ class FakeCloud:
         return "about $0.05 an hour"
 
     def ensure_firewall(self, sess, name, net, dep_id=None):
+        if self.fail_on == "firewall":
+            raise aws.AwsError("the cloud said no")
         self.did.append("firewall")
         self.ids.add(dep_id)
         return "sg-1"
 
     def ensure_address(self, sess, name, dep_id=None):
+        if self.fail_on == "address":
+            raise aws.AwsError("the cloud said no")
         self.did.append("address")
         self.ids.add(dep_id)
         return {"id": "eipalloc-1", "ip": "203.0.113.10"}
@@ -61,7 +69,21 @@ class FakeCloud:
         if self.existing_record and self.existing_record != ip:
             raise aws.AwsError(f"{hostname} already has an A record in this zone, pointing somewhere else.")
         self.did.append(("record", zone_id, hostname, ip))
+        self.records[hostname] = [ip]
         return not self.existing_record
+
+    def record_values(self, sess, zone_id, hostname):
+        return self.records.get(hostname)
+
+    def delete_record(self, sess, zone_id, hostname, ip):
+        if self.records.get(hostname) != [ip]:
+            return False  # changed since it was made: left alone
+        del self.records[hostname]
+        self.did.append(("unrecord", hostname))
+        return True
+
+    def leftovers(self, sess, dep):
+        return self.left
 
     def launch(self, sess, name, image, net, firewall_id, address, instance_type, user_data, dep_id=None):
         self.did.append("launch")
@@ -72,8 +94,10 @@ class FakeCloud:
     def console_output(self, sess, name, instance_id, dep_id=None, zone=None):
         return self.console
 
-    def destroy(self, sess, name, dns=None, dep_id=None, zone=None):
-        self.did.append(("destroy", dns, dep_id))
+    def destroy(self, sess, name, dep_id=None, zone=None, before_release=None):
+        if before_release:
+            before_release()
+        self.did.append(("destroy", dep_id))
         return ["instance i-1", "address 203.0.113.10"]
 
 
@@ -243,9 +267,11 @@ def test_destroy_needs_the_name_repeated_and_forgets_everything(cloud):
     assert state.exists("acme")
     result = deploy.destroy("acme", "acme")
     assert result["removed"] == [
-        "instance i-1", "address 203.0.113.10", "this computer's record of it and the stored admin sign-in",
+        "DNS record bowtie.example.com", "instance i-1", "address 203.0.113.10",
+        "this computer's record of it and the stored admin sign-in",
     ]
-    assert cloud.did[-1][0] == "destroy" and cloud.did[-1][1]["zone_id"] == "Z1"
+    # the name stopped pointing at the address before the address was given up
+    assert [d[0] for d in cloud.did if isinstance(d, tuple)][-2:] == ["unrecord", "destroy"]
     assert not state.exists("acme") and state.get_secret("acme", "admin_password") is None
     assert "still_there" not in result  # the record was ours and went with the rest
 
@@ -254,13 +280,14 @@ def test_destroy_stops_while_someone_elses_dns_record_points_at_the_address(clou
     cloud.zone = None  # the user added the record where their domain is hosted
     _plan()
     monkeypatch.setattr(deploy, "_resolves_to", lambda host, ip: True)
+    monkeypatch.setattr(deploy, "_points_at", lambda host, ip: "yes")
     _apply()
     result = deploy.destroy("acme", "acme")
     assert result["removed"] == [] and "still points at this deployment's address" in result["blocked"]
     assert state.exists("acme") and not [d for d in cloud.did if d[0] == "destroy"]
     # only after the user accepts leaving the name behind
     result = deploy.destroy("acme", "acme", accept_dangling_dns=True)
-    assert "instance i-1" in result["removed"] and "still points at 203.0.113.10" in result["still_there"]
+    assert "instance i-1" in result["removed"] and "may still point at 203.0.113.10" in result["still_there"]
     assert not state.exists("acme")
 
 
@@ -291,7 +318,7 @@ def test_resources_are_tied_to_an_id_made_for_this_plan(cloud):
     deploy.status("acme")
     assert len(dep_id) == 32 and cloud.ids == {dep_id}
     deploy.destroy("acme", "acme")
-    assert cloud.did[-1][2] == dep_id
+    assert cloud.did[-1] == ("destroy", dep_id)
     _plan()
     assert state.load("acme")["deployment_id"] != dep_id  # never reused
 
@@ -316,11 +343,12 @@ def test_an_existing_dns_record_is_never_replaced(cloud):
 def test_a_record_the_user_already_made_stays_theirs(cloud, monkeypatch):
     cloud.existing_record = "203.0.113.10"  # already points at this deployment's address
     monkeypatch.setattr(deploy, "_resolves_to", lambda host, ip: True)
+    monkeypatch.setattr(deploy, "_points_at", lambda host, ip: "yes")
     _plan()
     _apply()
     assert state.load("acme")["dns"]["created"] is False
     blocked = deploy.destroy("acme", "acme")
-    assert "did not create that DNS record" in blocked["blocked"]
+    assert "cannot remove that DNS record" in blocked["blocked"] and cloud.records  # their record is untouched
 
 
 def test_deployment_names_cannot_collide_with_environment_labels(cloud):
@@ -400,3 +428,153 @@ def test_secret_looking_fields_never_leave():
                      "BOWTIE_SYNC_PSK": "p", "empty_secret": ""})
     assert cleaned == {"name": "x", "dex_client_secret": "<hidden>", "nested": [{"password_hash": "<hidden>", "ok": 1}],
                        "BOWTIE_SYNC_PSK": "<hidden>", "empty_secret": ""}
+
+
+# -- one operation at a time, and a plan that cannot be lost -------------------------------
+
+
+def test_a_second_operation_on_the_same_deployment_does_not_run_alongside(cloud):
+    _plan()
+    with state.deployment_lock("acme"):
+        for busy in (lambda: _apply(), lambda: deploy.status("acme"), lambda: deploy.destroy("acme", "acme"), _plan):
+            with pytest.raises(state.Busy, match="still running"):
+                busy()
+    assert cloud.did == [] and state.load("acme")["phase"] == "planned"
+    _apply()  # the lock is free again
+
+
+def test_an_interrupted_apply_keeps_what_it_made_and_cannot_be_planned_over(cloud):
+    plan = _plan()
+    cloud.fail_on = "address"
+    with pytest.raises(aws.AwsError):
+        deploy.apply("acme", plan["plan_id"])
+    record = state.load("acme")
+    assert record["phase"] == "applying" and record["firewall"] == "sg-1" and "address" not in record
+    # a new plan would have forgotten the firewall rule that now exists
+    with pytest.raises(deploy.DeployError, match="already exists"):
+        _plan()
+    assert "did not finish" in deploy.status("acme")["next"]
+    # finishing it takes the same approved plan id, and makes nothing twice
+    with pytest.raises(deploy.DeployError, match="not the id of the current plan"):
+        deploy.apply("acme", "000000000000")
+    cloud.fail_on = None
+    deploy.apply("acme", plan["plan_id"])
+    assert cloud.did.count("firewall") == 1 and cloud.did.count("address") == 1
+    assert state.load("acme")["phase"] != "applying"
+
+
+def test_an_interrupted_apply_can_be_removed(cloud):
+    plan = _plan()
+    cloud.fail_on = "address"
+    with pytest.raises(aws.AwsError):
+        deploy.apply("acme", plan["plan_id"])
+    result = deploy.destroy("acme", "acme")
+    assert cloud.did[-1][0] == "destroy"
+    assert "instance i-1" in result["removed"] and not state.exists("acme")
+
+
+def test_the_plan_id_is_needed_at_every_later_step_too(cloud):
+    _plan()
+    _apply()
+    with pytest.raises(deploy.DeployError, match="not the id of the current plan"):
+        deploy.apply("acme", "000000000000")
+
+
+# -- records made by 0.2.0 -----------------------------------------------------------------
+
+
+def _old_record(phase="ready"):
+    _plan()
+    _apply()
+    record = state.load("acme")
+    for key in ("deployment_id", "plan_id", "applied_plan"):
+        record.pop(key, None)
+    record.update(phase=phase, instance_id="i-1")
+    state.save("acme", record)
+
+
+def test_a_record_without_its_own_id_gets_no_cloud_changes(cloud):
+    _old_record(phase="awaiting_dns")
+    before = list(cloud.did)
+    assert "0.2.0" in deploy.status("acme")["problem"]
+    with pytest.raises(deploy.DeployError, match="not the id of the current plan"):
+        deploy.apply("acme", "anything")
+    assert cloud.did == before
+
+
+def test_removing_an_old_record_deletes_nothing_in_the_cloud(cloud):
+    _old_record()
+    before = list(cloud.did)
+    cloud.left = ["instance i-1", "address 203.0.113.10 (eipalloc-1)"]
+    result = deploy.destroy("acme", "acme")
+    assert result["removed"] == [] and result["still_there"] == cloud.left and "0.2.0" in result["blocked"]
+    assert cloud.did == before and state.exists("acme")
+    cloud.left = []  # the user removed them in the cloud console
+    result = deploy.destroy("acme", "acme")
+    assert "already gone" in result["removed"][0] and cloud.did == before and not state.exists("acme")
+
+
+@pytest.mark.parametrize("module", ["aws", "gcp"])
+@pytest.mark.parametrize("missing", [None, "", "prod", "0" * 31, "G" * 32])
+def test_no_cloud_lookup_is_ever_made_by_name_alone(module, missing):
+    import importlib
+
+    provider = importlib.import_module(f"bowtie_mcp.{module}")
+    with pytest.raises(Exception, match="no id of its own"):
+        provider._id(missing)
+    assert provider._id("0123456789abcdef0123456789abcdef")
+
+
+# -- the name and the address at removal ------------------------------------------------------
+
+
+def test_a_record_of_ours_that_someone_changed_still_blocks_removal(cloud):
+    _plan()
+    _apply()
+    cloud.records["bowtie.example.com"] = ["203.0.113.10", "198.51.100.7"]  # edited since
+    result = deploy.destroy("acme", "acme")
+    assert "still points at this deployment's address" in result["blocked"]
+    assert not [d for d in cloud.did if d[0] == "destroy"] and state.exists("acme")
+
+
+def test_a_dns_check_that_fails_blocks_removal_instead_of_passing(cloud, monkeypatch):
+    cloud.zone = None
+    _plan()
+    monkeypatch.setattr(deploy, "_resolves_to", lambda host, ip: True)
+    _apply()
+    monkeypatch.setattr(deploy, "_points_at", lambda host, ip: "unknown")
+    result = deploy.destroy("acme", "acme")
+    assert "could not be checked" in result["blocked"] and state.exists("acme")
+    assert not [d for d in cloud.did if d[0] == "destroy"]
+
+
+def test_the_address_is_kept_until_the_removed_record_has_expired(cloud, monkeypatch):
+    _plan()
+    _apply()
+    cloud.RECORD_TTL = 60
+    waited = []
+    monkeypatch.setattr(deploy.time, "sleep", waited.append)
+    deploy.destroy("acme", "acme")
+    assert len(waited) == 1 and 55 < waited[0] <= 60
+
+
+def test_whether_a_name_points_at_an_address(monkeypatch):
+    import socket
+
+    def answers(*ips):
+        return lambda *a, **k: [(socket.AF_INET, 0, 0, "", (ip, 443)) for ip in ips]
+
+    monkeypatch.setattr(deploy.socket, "getaddrinfo", answers("198.51.100.7", "203.0.113.10"))
+    assert deploy._points_at("bowtie.example.com", "203.0.113.10") == "yes"  # one of several still counts
+    monkeypatch.setattr(deploy.socket, "getaddrinfo", answers("198.51.100.7"))
+    assert deploy._points_at("bowtie.example.com", "203.0.113.10") == "no"
+
+    def fail(code):
+        def lookup(*a, **k):
+            raise socket.gaierror(code, "x")
+        return lookup
+
+    monkeypatch.setattr(deploy.socket, "getaddrinfo", fail(socket.EAI_NONAME))
+    assert deploy._points_at("bowtie.example.com", "203.0.113.10") == "no"
+    monkeypatch.setattr(deploy.socket, "getaddrinfo", fail(socket.EAI_AGAIN))
+    assert deploy._points_at("bowtie.example.com", "203.0.113.10") == "unknown"
