@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-from . import deploy, local_client, state
-from .app import tool
+from . import app as _app
+from . import deploy, local_client, state, validate
+from .app import stage, tool
+from .connection import resolve
 
 # -- deploy ----------------------------------------------------------------------
 
@@ -35,8 +37,9 @@ def plan_deployment(
     org_name: str = "",
 ) -> dict:
     """Work out what deploying a controller would create and cost. Creates
-    nothing. `name` is a short label for this deployment (lowercase letters,
-    digits, dashes). `admin_email` becomes the first admin.
+    nothing. Returns the plan and a plan_id; apply_deployment needs that id.
+    `name` is a short label for this deployment (lowercase letters, digits,
+    dashes). `admin_email` becomes the first admin.
 
     Naming, pick one. Default: `hostname`, the DNS name the controller will
     answer on, in a domain the user controls; nothing about the deployment
@@ -64,31 +67,25 @@ def plan_deployment(
 
 
 @tool
-def apply_deployment(name: str) -> dict:
-    """Create the cloud resources from a plan the user has agreed to: this
-    costs money. Returns within about a minute; the controller then takes a
-    few more minutes to start. Follow it with deployment_status.
+def apply_deployment(name: str, plan_id: str) -> dict:
+    """Create the cloud resources from the plan the user has agreed to: this
+    costs money. `plan_id` is the id of the plan they were shown; a plan made
+    since then has a different id and must be shown first. Returns within
+    about a minute; the controller then takes a few more minutes to start.
+    Follow it with deployment_status.
     """
-    return deploy.apply(name)
+    return deploy.apply(name, plan_id)
 
 
 @tool
 def deployment_status(name: str, wait_seconds: int = 0) -> dict:
-    """Where a deployment stands, and what to do next. Also moves it forward:
-    launches once DNS is in place, and configures the controller the first
-    time it answers. Pass wait_seconds (up to 50) to wait for progress.
+    """Where a deployment stands, and what to do next. For a deployment whose
+    plan has been applied it also carries the plan forward: it starts the
+    controller once DNS is in place and makes the settings listed in the
+    plan the first time the controller answers. Pass wait_seconds (up to 50)
+    to wait for progress.
     """
     return deploy.status(name, wait_seconds)
-
-
-@tool
-def deployment_console(name: str, lines: int = 40) -> dict:
-    """The last lines the controller's instance wrote to its serial console.
-    For working out why a boot is stuck; not needed in a normal deployment.
-    """
-    out = deploy.console_tail(name, lines)
-    out["console"] = [line for line in out["console"] if "following key" not in line]
-    return out
 
 
 @tool
@@ -100,13 +97,28 @@ def list_deployments() -> dict:
 
 
 @tool
-def destroy_deployment(name: str, confirm_name: str) -> dict:
+def destroy_deployment(name: str, confirm_name: str, accept_dangling_dns: bool = False) -> dict:
     """Permanently delete a deployment's cloud resources (instance, address,
     firewall rule, the DNS record it created) and its local records. The
     controller and everything configured on it are gone for good. Get the
     user's explicit agreement first; confirm_name must repeat the name.
+
+    If a DNS record these tools did not create still points at the
+    deployment's address, nothing is removed and the answer says why.
+
+    The DNS record these tools created goes first. The address is given up
+    only when it is established that no resolver can still be answering with
+    it: the DNS provider has confirmed the record is gone from all its name
+    servers, and the record's lifetime has passed since. On AWS that is
+    usually a minute or two inside this call. Where it cannot be established
+    (Google Cloud, a record kept somewhere else, a record someone else
+    removed), everything else is removed and the answer lists the address
+    under still_there, kept reserved, and says under blocked what to do.
+
+    Pass accept_dangling_dns=true only after the user has agreed to give up
+    an address that a name may still lead to.
     """
-    return deploy.destroy(name, confirm_name)
+    return deploy.destroy(name, confirm_name, accept_dangling_dns)
 
 
 # -- this computer -----------------------------------------------------------------
@@ -115,9 +127,10 @@ def destroy_deployment(name: str, confirm_name: str) -> dict:
 @tool
 def install_client(name: str, headless: bool = False) -> dict:
     """Download the newest Bowtie client for this computer, check it against
-    its published checksum, point it at the deployment's controller and
-    install it. The operating system asks the user for admin rights. If this
-    computer is already set up for a different controller nothing is
+    its published checksum and Bowtie's signature, point it at the
+    deployment's controller and install it. The operating system asks the
+    user for admin rights. If this computer's client is already set up, for
+    another controller or by hand or through its own window, nothing is
     changed: a client belongs to one organization at a time. `headless`
     picks the Linux package with no desktop tray.
     """
@@ -129,12 +142,53 @@ def install_client(name: str, headless: bool = False) -> dict:
 
 @tool
 def enroll_this_device(name: str, wait_seconds: int = 40) -> dict:
-    """Approve this computer on the controller and assign it to the admin, so
-    the tunnel comes up without anyone opening the web console.
+    """Find this computer on the controller and prepare its approval, so the
+    tunnel can come up without anyone opening the web console. The computer
+    is recognised by the device id and tunnel key its own client reports,
+    never by its name, and only when the operating system shows that the
+    answer came from the Bowtie service itself. When it does not, nothing is
+    prepared and the user approves the device in the web console. Changes
+    nothing: returns a change_id for apply_change, to be used after the user
+    agrees.
     """
-    dep = state.load(name)
-    ctl = deploy.controller_for(name)
+    conn = resolve(name)
+    ctl = _app.controller_for(conn)
     try:
-        return local_client.enroll(ctl, dep["hostname"], wait_seconds)
+        found = local_client.find_this_device(ctl, name, wait_seconds)
+        if "device" not in found:
+            return {"enrolled": False, **found}
+        device = found["device"]
+        me = ctl.me()
     finally:
         ctl.close()
+    mark = _app.state_fingerprint(conn)
+    device_id = validate.object_id(device.get("id"), "device id")
+    user_id = validate.object_id(me.get("id"), "user id")
+    label = validate.display(device.get("name") or device_id, 80)
+    calls = []
+    if device.get("state") != "accepted":
+        calls.append(["change_device_state", [[{"id": device_id, "state": "accepted"}]]])
+    if device.get("assigned_to_user") != user_id:
+        calls.append(["assign_device", [device_id, user_id]])
+    if not calls:
+        return {"enrolled": True, "device": label, "did": ["nothing; it was already approved and assigned"]}
+    details = {
+        "device": label,
+        "device_id": device_id,
+        "operating_system": validate.display(device.get("device_os"), 40),
+        "recognised_by": "the device id and tunnel key this computer's own client reports",
+        "tunnel_public_key": found["reported"]["public_key"],
+        "assign_to": conn.signed_in_as,
+    }
+    # Checked again when the change is applied: the same device, still
+    # waiting, under the same key, and still what this computer's client says it is.
+    checks = [{
+        "kind": "device_waiting", "id": device_id, "public_key": found["reported"]["public_key"],
+        "hostname": state.load(name)["hostname"],
+    }]
+    return stage(
+        conn, "enroll_this_device", f"approve this computer ({label}) and assign it to {conn.signed_in_as}",
+        details, calls,
+        ["Approving this computer lets it onto the network under the existing rules."],
+        checks=checks, fingerprint=mark,
+    )

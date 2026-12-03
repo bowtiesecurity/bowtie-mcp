@@ -3,12 +3,13 @@ every staged change goes through."""
 
 from __future__ import annotations
 
-import inspect
 import time
 
-from . import policy, state
+import anyio
+
+from . import local_client, policy, redact, state, validate
+from . import app as _app
 from .app import tool, with_controller
-from .client import BowtieClient
 from .connection import resolve
 
 
@@ -105,7 +106,8 @@ def propose_change(changes: list[dict], reason: str = "", deployment: str = "") 
     """
 
     def run(ctl, conn):
-        proposal = policy.propose(ctl, conn.label, changes, reason)
+        binding = {"target": conn.base_url, "principal": conn.signed_in_as}
+        proposal = policy.propose(ctl, conn.label, changes, reason, binding)
         proposal["controller"] = conn.host
         if deployment:
             proposal["next"] += f" Pass deployment='{deployment}' again."
@@ -117,51 +119,98 @@ def propose_change(changes: list[dict], reason: str = "", deployment: str = "") 
 @tool
 async def apply_change(change_id: str, deployment: str = "") -> dict:
     """Carry out a change the user has seen and agreed to. `change_id` comes
-    from propose_change or from any other tool that returned one. A set of
-    rule changes is refused if the controller's state has changed since it
-    was proposed.
+    from propose_change or from any other tool that returned one. Each
+    change can be applied once, only on the Controller and as the user it
+    was made for, and a set of rule changes is refused if the Controller's
+    state has changed since it was proposed.
     """
     conn = resolve(deployment)
-    proposal = state.load_proposals(conn.label).get(change_id)
-    if proposal and "call" in proposal:
-        return await _apply_single(conn, change_id, proposal)
-    return with_controller(deployment, lambda ctl, _conn: policy.apply(ctl, conn.label, change_id))
+    # Taken out of the store before anything runs, so it cannot run twice.
+    record = state.take_proposal(conn.label, str(change_id))
+    if not record:
+        raise policy.PolicyError(f"There is no pending proposal '{validate.display(change_id, 40)}'. Make the request again.")
+    if time.time() - record.get("created", 0) > policy.PROPOSAL_SECONDS:
+        raise policy.PolicyError("That proposal is more than 30 minutes old. Make the request again.")
+    if record.get("target") != conn.base_url or record.get("principal") != conn.signed_in_as:
+        raise policy.PolicyError(
+            "That proposal was made for a different Controller or sign-in. Nothing was changed; "
+            "make the request again."
+        )
+    if "steps" in record:
+        # The Controller that was just checked against the proposal is the one that is used.
+        ctl = _app.controller_for(conn)
+        try:
+            return policy.apply_taken(ctl, conn.label, change_id, record)
+        finally:
+            ctl.close()
+    return await _apply_calls(conn, change_id, record)
 
 
-async def _apply_single(conn, change_id: str, proposal: dict) -> dict:
-    """One staged API call, from a tool in server.py."""
-    from . import server  # the API client lives with those tools
+async def _checks(conn, record: dict, client) -> None:
+    """What had to be true when the change was prepared must still be true."""
+    for check in record.get("checks") or []:
+        if check.get("kind") != "device_waiting":
+            raise policy.PolicyError("That proposal carries a condition these tools do not know. Nothing was changed.")
+        found = await client.get_device(validate.object_id(check.get("id"), "device id"))
+        device = found.get("device", found) if isinstance(found, dict) else {}
+        try:
+            mine = await anyio.to_thread.run_sync(local_client.local_pending_device, str(check.get("hostname")))
+        except local_client.ClientError:
+            mine = None  # an answer that cannot be tied to the Bowtie service is no answer
+        if (
+            not isinstance(device, dict)
+            or device.get("public_key") != check.get("public_key")
+            or device.get("state") != "pending"
+            or mine != {"id": check.get("id"), "public_key": check.get("public_key")}
+        ):
+            raise policy.PolicyError(
+                "This computer's client no longer reports the device that was shown, or the Controller no "
+                "longer holds it waiting under the same key. Nothing was approved; run enroll_this_device again."
+            )
+    wanted = record.get("fingerprint")
+    if wanted and await anyio.to_thread.run_sync(_app.state_fingerprint, conn) != wanted:
+        raise policy.PolicyError(
+            "The controller's rules, users, devices, DNS or sites have changed since this was prepared. "
+            "Nothing was changed; make the request again so it is checked against the current state."
+        )
 
-    if time.time() - proposal["created"] > policy.PROPOSAL_SECONDS:
-        raise policy.PolicyError("That proposal is more than 30 minutes old. Make the change request again.")
-    method, args = proposal["call"]
-    send = getattr(BowtieClient, method, None)
-    if method.startswith("_") or not inspect.iscoroutinefunction(send):
-        raise policy.PolicyError(f"Proposal '{change_id}' names something that cannot be carried out.")
 
-    failure = None
-    result = None
+async def _apply_calls(conn, change_id: str, record: dict) -> dict:
+    """The API calls staged by one tool in server.py or deploy_tools.py."""
+    from . import server  # the API client and the list of calls that may be staged live there
+
+    calls = record.get("calls") or []
+    for method, _args in calls:
+        if method not in server.STAGED_CALLS:
+            raise policy.PolicyError("That proposal names something these tools do not do. Nothing was changed.")
+    client = server._get_client(conn)
+    await _checks(conn, record, client)
+    done, failure, result = [], None, None
     try:
-        result = await getattr(server._get_client(conn), method)(*args)
+        for method, args in calls:
+            # Rechecked now, not only when staged: a Controller is never
+            # approved, assigned or deleted through the device tools.
+            for device_id in server.devices_touched(method, args):
+                await server._refuse_controller(device_id, client)
+            result = await getattr(client, method)(*args)
+            done.append(method)
     except Exception as exc:
-        failure = {"failed_step": proposal["action"], "error": str(exc)}
+        failure = {"failed_step": record["action"], "error": redact.text(validate.display(exc, 300))}
     state.log_change(
         conn.label,
         {
             "change_id": change_id,
             "by": conn.signed_in_as,
             "reason": "",
-            "applied": [] if failure else [proposal["action"]],
-            "details": proposal["details"],
+            "applied": [record["action"]] if not failure else [],
+            "details": record.get("details"),
             "failure": failure,
         },
     )
-    proposals = state.load_proposals(conn.label)
-    proposals.pop(change_id, None)
-    state.save_proposals(conn.label, proposals)
     if failure:
-        return {"applied": [], **failure, "note": "Nothing was changed."}
-    return {"applied": [proposal["action"]], "result": result}
+        note = "Nothing was changed." if not done else "Part of this change was made before the failure."
+        return {"applied": [], **failure, "note": note}
+    return {"applied": [record["action"]], "result": result}
 
 
 @tool

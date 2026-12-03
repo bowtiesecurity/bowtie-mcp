@@ -12,32 +12,28 @@ from typing import Any
 
 import httpx
 
+from . import net, redact
+from .redact import scrub  # noqa: F401  (re-exported: the tools import it from here)
+from .validate import display
+
 API = "/-net/api/v0"
 _SESSION_SECONDS = 15 * 60
 
-# Keys whose values never go back to the model.
-_SECRET_MARKERS = ("secret", "password", "psk", "private", "token", "hash", "credential")
-
 
 class ControllerError(Exception):
-    pass
+    """A Controller refused or failed a request. The message never carries the
+    raw response: only the status and a short, cleaned excerpt."""
+
+    def __init__(self, message: str, status: int | None = None):
+        super().__init__(message)
+        self.status = status
 
 
-def scrub(value: Any) -> Any:
-    """Drop secret-looking fields from anything returned to the agent."""
-    if isinstance(value, dict):
-        return {
-            k: ("<hidden>" if _is_secret(k) and v not in (None, "", [], {}) else scrub(v))
-            for k, v in value.items()
-        }
-    if isinstance(value, list):
-        return [scrub(v) for v in value]
-    return value
-
-
-def _is_secret(key: str) -> bool:
-    key = key.lower()
-    return any(marker in key for marker in _SECRET_MARKERS)
+def said(body: str) -> str:
+    """What a Controller answered, cut down for display: one line, no control
+    characters, no credential this process knows, at most 160 characters."""
+    excerpt = display(redact.text(body or ""), 160)
+    return f' The Controller said: "{excerpt}"' if excerpt else ""
 
 
 class Controller:
@@ -50,17 +46,26 @@ class Controller:
         *,
         base_url: str | None = None,
         api_key: tuple[str, str] | None = None,
+        connect_to: str | None = None,
     ):
+        """`connect_to` is the address reserved for a Controller that is being
+        set up: every request then goes to that address, with the certificate
+        still checked against the name."""
         self.host = host
         self.email = email or (f"API key {api_key[0]}" if api_key else "")
         self._password = password
         self._api_key = api_key
         self._logged_in_at = 0.0
+        redact.remember(password)
+        if api_key:
+            redact.remember(api_key[1])
+        if connect_to and transport is None:
+            transport = net.PinnedTransport(host, connect_to)
         self._http = httpx.Client(
             base_url=base_url or f"https://{host}",
             timeout=30,
             follow_redirects=False,
-            headers={"User-Agent": "bowtie-mcp"},
+            headers=dict(net.HEADERS),
             transport=transport,
             # An API key is sent with every request; there is no session to keep.
             auth=httpx.BasicAuth(*api_key) if api_key else None,
@@ -77,7 +82,7 @@ class Controller:
 
     def reachable(self) -> bool:
         try:
-            return self._http.get(f"{API}/ok", timeout=8).status_code == 200
+            return self._exchange("GET", f"{API}/ok", timeout=8).status_code == 200
         except httpx.HTTPError:
             return False
 
@@ -88,13 +93,12 @@ class Controller:
             raise ControllerError(
                 f"No sign-in for {self.host}: give an API key, or an admin email and password."
             )
-        resp = self._http.post(
-            f"{API}/user/login", json={"email": self.email, "password": self._password}
-        )
+        resp = self._exchange("POST", f"{API}/user/login", json={"email": self.email, "password": self._password})
         if resp.status_code not in (200, 303) or "user" not in self._http.cookies:
             raise ControllerError(
                 f"Sign-in to {self.host} failed (HTTP {resp.status_code}). "
-                "Check the admin email and password stored for this deployment."
+                "Check the admin email and password stored for this deployment.",
+                resp.status_code,
             )
         self._logged_in_at = time.monotonic()
 
@@ -109,8 +113,10 @@ class Controller:
             self.login()
             resp = self._send(method, path, body, params)
         if resp.status_code >= 400:
-            detail = resp.text.strip()[:300]
-            raise ControllerError(f"{method} {path} returned HTTP {resp.status_code}: {detail}")
+            raise ControllerError(
+                f"{method} {display(path, 80)} returned HTTP {resp.status_code}.{said(resp.text)}",
+                resp.status_code,
+            )
         if not resp.content:
             return None
         try:
@@ -119,7 +125,22 @@ class Controller:
             return resp.text
 
     def _send(self, method: str, path: str, body: Any, params: dict | None) -> httpx.Response:
-        return self._http.request(method, f"{API}{path}", json=body, params=params)
+        return self._exchange(method, f"{API}{path}", json=body, params=params)
+
+    def _exchange(self, method: str, url: str, **kwargs) -> httpx.Response:
+        """One request, with the answer bounded in size and time. Whatever
+        session cookie the Controller sets, on any answer, is kept out of
+        everything these tools return."""
+        def ask() -> httpx.Response:
+            with self._http.stream(method, url, **kwargs) as resp:
+                return net.bounded(resp)
+
+        # One limit on the whole exchange, from the request to the last byte.
+        # An exchange that is abandoned takes this connection with it.
+        answer = net.within(net.RESPONSE_SECONDS, ask, self._http.close)
+        for cookie in self._http.cookies.jar:
+            redact.remember(cookie.value)
+        return answer
 
     def me(self) -> dict:
         """The signed-in user. The controller wraps it: {"user": {...}, "devices": {...}}."""

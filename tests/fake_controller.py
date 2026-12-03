@@ -18,6 +18,7 @@ ALICE_ID = "22222222-2222-2222-2222-222222222222"
 SITE_ID = "33333333-3333-3333-3333-333333333333"
 LAPTOP_ID = "44444444-4444-4444-4444-444444444444"
 CONTROLLER_DEVICE_ID = "55555555-5555-5555-5555-555555555555"
+LAPTOP_KEY = "bGFwdG9wLWtleS1mb3ItdGVzdHMtMDAwMDAwMDAwMDA="
 
 
 class FakeController:
@@ -40,7 +41,7 @@ class FakeController:
         self.memberships: dict = {}
         self.devices = {
             LAPTOP_ID: {"id": LAPTOP_ID, "name": "alice-laptop", "state": "pending", "device_os": "MacOS",
-                        "assigned_to_user": None, "controller_id": None},
+                        "assigned_to_user": None, "controller_id": None, "public_key": LAPTOP_KEY},
             CONTROLLER_DEVICE_ID: {"id": CONTROLLER_DEVICE_ID, "name": "bt0", "state": "accepted",
                                    "device_os": "BowtieController", "assigned_to_user": None,
                                    "controller_id": "66666666-6666-6666-6666-666666666666"},
@@ -138,6 +139,9 @@ class FakeController:
         if (method, path) == ("POST", "/group/upsert"):
             self.groups[body["id"]] = {"id": body["id"], "name": body["name"]}
             return self._json(body)
+        if method == "GET" and path.startswith("/group/") and path.endswith("/list"):
+            group_id = path.split("/")[2]
+            return self._json({"id": group_id, "users": self.memberships.get(group_id, [])})
         if (method, path) == ("GET", "/collection"):
             return self._json(getattr(self, "collections", {}))
         if (method, path) in (("POST", "/group/addusers"), ("POST", "/group/removeusers")):
