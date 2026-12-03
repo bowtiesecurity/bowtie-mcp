@@ -271,7 +271,11 @@ def test_the_plan_creates_nothing_and_says_where_the_controller_joins(k2):
     assert plan["joins"]["release"].startswith("26.11.003") and k2.cloud.asked_for == ["26.11.003"]
     assert plan["warnings"] == []  # its network is inside the site's routes
     assert any("never put in the instance's start-up data" in line for line in plan["what_leaves_this_computer"])
-    assert any("api.ipify.org" in line and "bt2.example.com" in line for line in plan["what_leaves_this_computer"])
+    assert (
+        "Its setup wizard checks its name the way the web console's join does: it sends Bowtie's setup service its "
+        "hostname (bt2.example.com), its public address and a temporary organization name, so Bowtie can confirm "
+        "the name reaches it, and it asks a third-party service (api.ipify.org) for its own public address."
+    ) in plan["what_leaves_this_computer"]
     assert any("approved into the cluster" in line for line in plan["after_boot"])
     assert KEY not in json.dumps(plan)
     record = state.load("west-2")
