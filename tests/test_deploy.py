@@ -171,7 +171,7 @@ def test_user_data_skips_the_wizard_and_seeds_only_a_hash():
     assert email == "admin@example.com"
     assert hashed.startswith("$argon2i$")  # the controller rejects $argon2id$
     assert verify_secret(hashed.encode(), password.encode(), Type.I)
-    # No sync key: a Controller holding one hands its whole database to whoever presents it.
+    # No sync key in start-up data: whoever holds it can act as one of the cluster's Controllers.
     assert "BOWTIE_SYNC_PSK" not in text
 
 
@@ -481,8 +481,18 @@ def test_device_addresses_avoid_the_controllers_own_network(ctl, fake):
 def test_a_wizard_built_controller_is_not_given_a_second_set_of_defaults(ctl, fake):
     dep = {"name": "acme", "hostname": fake.host, "network": {"cidr": "172.31.0.0/16"},
            "telemetry": False, "starter_access": False, "naming": "bowtie_direct"}
+    fake.pools["wizard"] = {"id": "wizard", "range": "10.128.0.0/16"}  # what the wizard made
+    done = bootstrap.run(ctl, dep)
+    assert list(fake.pools) == ["wizard"] and not fake.dns and fake.org["name"] == "Demonstration"
+    assert done["device_addresses"] == "devices already get private IPv4 addresses"
+
+
+def test_a_wizard_built_controller_whose_device_range_was_refused_gets_one(ctl, fake):
+    # The wizard drops its device range when it overlaps the network it was given.
+    dep = {"name": "acme", "hostname": fake.host, "network": {"cidr": "10.128.4.0/22"},
+           "telemetry": False, "starter_access": False, "naming": "own_domain", "first_boot": "wizard"}
     bootstrap.run(ctl, dep)
-    assert not fake.pools and not fake.dns and fake.org["name"] == "Demonstration"
+    assert [p["range"] for p in fake.pools.values()] == ["10.129.0.0/16"] and not fake.dns
 
 
 # -- controller session ----------------------------------------------------------------------

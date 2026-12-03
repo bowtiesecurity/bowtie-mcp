@@ -246,7 +246,14 @@ class FakeSetup:
 
     def exchange_on_name(self, fqdn, messages, done, seconds=20, want_reply=None):
         self.world["log"].append(("on_name", fqdn, messages[0]))
-        self.world["state"]["ready_to_initialize"] = True
+        value = messages[0].get("value") or {}
+        current = self.world["state"]
+        current["owners"] = {email: {} for email in value.get("owners", {})}  # passwords are never shown
+        current["ipv4_pool"] = value.get("ipv4_pool") or None
+        current.setdefault("join", {})
+        current["ready_to_initialize"] = True
+        for meddle in self.world.get("meddle", []):  # someone else using the setup key meanwhile
+            meddle(current)
         return self.state()
 
     def commit(self, fqdn):
@@ -342,7 +349,8 @@ def test_the_whole_bowtie_direct_path_in_order(direct, fake, monkeypatch):
     key = state.get_secret("acme", "sync_key")
     assert len(key) == 43 and key not in json.dumps([e for e in sent if e[0] == "on_address"])
     assert on_name[2]["value"] == {"owners": {"admin@example.com": {"password": password}},
-                                   "nic": ["ens5", "172.31.5.9/20"], "site_range": "172.31.0.0/16", "psk": key}
+                                   "nic": ["ens5", "172.31.5.9/20"], "site_range": "172.31.0.0/16",
+                                   "ipv4_pool": "10.128.0.0/16", "psk": key}
 
     # the name stays in Bowtie's DNS, so removal stops until the user accepts that
     monkeypatch.setattr(deploy, "_points_at", lambda host, ip: "yes")
@@ -550,9 +558,30 @@ def test_an_own_domain_deployment_is_set_up_through_its_wizard_and_given_a_sync_
     assert key not in json.dumps([e for e in sent if e[0] == "on_address"])
     assert ("commit", "bowtie.example.com") in sent
     # The wizard made the organization's defaults itself; only the unattended path adds them.
+    # It was given a device range that avoids the VPC, and the range is checked once it runs.
+    assert on_name[0][2]["value"]["ipv4_pool"] == "10.128.0.0/16"
     configured = status["configured"]
-    assert "default_rule" in configured and "controller_approval" in configured
-    assert not {"organization", "device_addresses", "dns"} & set(configured)
+    assert "default_rule" in configured and "controller_approval" in configured and "device_addresses" in configured
+    assert not {"organization", "dns"} & set(configured)
+
+
+@pytest.mark.parametrize("meddle, said", [
+    (lambda s: s["owners"].update({"someone@else.example": {}}), "its first admin accounts"),
+    (lambda s: s["join"].update({"https://elsewhere.example/": {"type": "initial"}}), "Controllers it asked to join"),
+    (lambda s: s.update(ipv4_pool=None), "its device address range"),
+])
+def test_setup_changed_by_someone_else_is_not_finished(own, meddle, said):
+    cloud, world, _plan = own
+    world["meddle"] = [meddle]
+    deploy.apply("acme", state.load("acme")["plan_id"])
+    cloud.console = CONSOLE.format(fp=":".join(["AB"] * 32))
+    world["state"]["hostname"].update(public_ip="203.0.113.10", test_ok=True)
+    world["state"].update(network_options={"ens5": ["172.31.5.9/20"]}, tls_ok=True)
+    world["live"] = True
+    for _ in range(4):
+        status = deploy.status("acme")
+    assert status["phase"] == "wizard_admin" and said in status["problem"] and "not finished" in status["problem"]
+    assert not any(e[0] == "commit" for e in world["log"] if isinstance(e, tuple))
 
 
 def test_where_the_images_wizard_cannot_be_used_the_plan_says_no_controller_can_be_added(direct):

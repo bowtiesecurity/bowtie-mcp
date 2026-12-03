@@ -44,8 +44,22 @@ SYNC_KEY_HOWTO = (
 NO_SYNC_KEY_HERE = (
     "'{cluster}' was deployed without a sync key, so no Controller can be added to it. These tools give "
     "a new deployment a key only through its setup wizard, never in start-up data: a Controller that "
-    "holds the key serves the organization's whole database to anyone who presents it. On Google Cloud "
+    "holds the key can act as one of the cluster's Controllers. On Google Cloud "
     "the image's wizard cannot be used safely, and deployments made before this version have none."
+)
+REDIRECTING_PEER = (
+    "{peer} answers the address a joining Controller sends the sync key to with a redirect. A Controller "
+    "in setup follows redirects and keeps the key with it, so no Controller is added through it."
+)
+SETUP_KEY_EXPOSURE = (
+    "Until setup finishes, a few minutes after launch, anyone who can read this instance's console output "
+    "in the cloud account, and can reach the instance, could use its one-time setup key too. Before "
+    "finishing, these tools check that the setup holds only what they gave it, and stop if it does not."
+)
+SETUP_TAMPERED = (
+    "This Controller's setup was changed by something other than these tools ({what}), so setup was not "
+    "finished. Anyone who can read the instance's console output in the cloud account, and reach it, can "
+    "use its setup key while it is being set up."
 )
 NO_WIZARD_HERE = (
     "Adding a Controller on {cloud} is not supported yet. The new Controller is given the cluster's sync "
@@ -352,6 +366,7 @@ def _disclosure(dep: dict) -> list[str]:
             "certificate, setup stops and nothing is sent. The admin password and the sync key are only "
             "sent once the controller has a trusted certificate for its name."
         )
+        lines.append(SETUP_KEY_EXPOSURE)
     if dep["telemetry"]:
         lines.append(
             "The controller sends Bowtie usage telemetry, as every Bowtie controller does by default: "
@@ -451,6 +466,7 @@ def _plan_join(
             "join. " + SYNC_KEY_HOWTO.format(cluster=cluster_name)
         )
     ctl = _cluster_controller(cluster_name)
+    attached = ctl.host
     try:
         listed = cluster.controllers(ctl)
         listed_sites = cluster.sites(ctl)
@@ -487,9 +503,11 @@ def _plan_join(
             )
         joins_site = {"id": str(uuid.uuid4()), "name": new_name, "new": True}
     try:
-        through = cluster.entrypoint(listed, None if joins_site["new"] else joins_site["id"])
+        through = cluster.entrypoint(listed, attached)
     except ClusterError as exc:
         raise DeployError(str(exc)) from None
+    if cluster.redirects_join(through):
+        raise DeployError(REDIRECTING_PEER.format(peer=through))
     if not cluster.reachable(through):
         warnings.append(
             f"This computer could not reach {through} with a certificate it trusts. The new Controller "
@@ -609,6 +627,7 @@ def _describe_join(dep: dict) -> dict:
             "(api.ipify.org) for its own public address.",
             "The cluster's sync key goes only to the new Controller, over a connection to its own name at "
             "its own address with a trusted certificate. It is never put in the instance's start-up data.",
+            SETUP_KEY_EXPOSURE,
             "While it waits for approval the cluster shows a temporary site named after it, which the new "
             "Controller removes once it has joined.",
             "Joining copies the organization's data to the new Controller. For a large organization this can "
@@ -858,6 +877,7 @@ def _advance_wizard(name: str, dep: dict) -> None:
                 key = cloudinit.new_sync_key()
                 state.set_secret(name, "sync_key", key)
             redact.remember(key)
+            pool = bootstrap.device_pool(dep["network"]["cidr"])
             ready = setup.exchange_on_name(
                 fqdn,
                 [{
@@ -866,6 +886,7 @@ def _advance_wizard(name: str, dep: dict) -> None:
                         "owners": {dep["admin_email"]: {"password": state.get_secret(name, "admin_password")}},
                         "nic": [nic, address],
                         "site_range": dep["network"]["cidr"],
+                        "ipv4_pool": pool or "",
                         "psk": key,
                     },
                 }],
@@ -874,6 +895,7 @@ def _advance_wizard(name: str, dep: dict) -> None:
             )
             if not ready.get("ready_to_initialize"):
                 return
+            _check_setup(ready, fqdn, owners={dep["admin_email"]}, peers=set(), pool=pool)
             setup.commit(fqdn)
         state.set_secret(name, "setup_key", "")
         dep["phase"] = "booting"
@@ -950,6 +972,50 @@ def _join_entry(current: dict, peer: str) -> dict:
     return {}
 
 
+def _check_setup(current: dict, fqdn: str, owners: set, peers: set, pool: str | None = None) -> None:
+    """Before a Controller's setup is finished, check it holds only what
+    these tools gave it. Its setup key is printed on its console, and anyone
+    who can read that and reach the Controller can change its setup."""
+    found = []
+    if wizard.fqdn_of(current) != fqdn:
+        found.append(f"its name is now {validate.display(wizard.fqdn_of(current), 80)}")
+    if {str(e).lower() for e in (current.get("owners") or {})} != {e.lower() for e in owners}:
+        found.append("its first admin accounts")
+    if {str(u).rstrip("/") for u in (current.get("join") or {})} != {p.rstrip("/") for p in peers}:
+        found.append("the Controllers it asked to join; the sync key may have been sent to one of them, so change it")
+    if pool is not None and current.get("ipv4_pool") != pool:
+        found.append("its device address range")
+    if found:
+        raise DeployError(SETUP_TAMPERED.format(what="; ".join(found)))
+
+
+def _still_as_planned(dep: dict) -> None:
+    """Just before the sync key goes to the new Controller: the Controller it
+    joins through is still a joined member that does not redirect, the site
+    is still there, and the cluster still runs the planned release."""
+    j = dep["joins"]
+    ctl = _cluster_controller(j["cluster"])
+    try:
+        listed = cluster.controllers(ctl)
+        cluster.entrypoint(listed, bootstrap._host_of(j["through"]))
+        changed = []
+        if cluster.version(listed) != j["version"]:
+            changed.append("its release")
+        if not any(str(s.get("id")) == j["site"]["id"] for s in cluster.sites(ctl)):
+            changed.append(f"site '{j['site']['name']}' is gone")
+    except ClusterError as exc:
+        raise DeployError(f"{exc} The sync key was not sent.") from None
+    finally:
+        ctl.close()
+    if changed:
+        raise DeployError(
+            f"The cluster changed since this plan was made ({', '.join(changed)}), so the sync key was not sent. "
+            "Remove this deployment and plan the Controller again."
+        )
+    if cluster.redirects_join(j["through"]):
+        raise DeployError(REDIRECTING_PEER.format(peer=j["through"]) + " The sync key was not sent.")
+
+
 def _advance_join_setup(name: str, dep: dict) -> None:
     """The setup wizard of a Controller joining a cluster. Each step can be
     repeated safely. The order matters: the new Controller's identity is
@@ -1006,6 +1072,7 @@ def _advance_join_setup(name: str, dep: dict) -> None:
                 + SYNC_KEY_HOWTO.format(cluster=j["cluster"])
             )
         redact.remember(key)
+        _still_as_planned(dep)
         setup = _setup(name, dep)
         nic, address = wizard.first_interface(setup.state())
         answered = setup.exchange_on_name(
@@ -1054,6 +1121,11 @@ def _advance_join(name: str, dep: dict) -> None:
             state.save(name, dep)
         member = dep["member"]
         if not dep.get("approved"):
+            try:
+                _check_setup(_setup(name, dep).state(), dep["hostname"], owners=set(), peers={j["through"]})
+            except DeployError:
+                cluster.refuse(ctl, identity)  # a cluster that lets Controllers in on the key alone took it already
+                raise
             dep["approved"] = cluster.approve(ctl, identity)
             dep["approved_at"] = int(time.time())
             state.save(name, dep)
@@ -1061,8 +1133,14 @@ def _advance_join(name: str, dep: dict) -> None:
         if not in_place and not dep.get("committed"):
             # Approved. The wizard can finish the join once it has the organization from the cluster.
             setup = _setup(name, dep)
-            if not setup.state().get("ready_to_join"):
+            current = setup.state()
+            if not current.get("ready_to_join"):
                 return
+            try:
+                _check_setup(current, dep["hostname"], owners=set(), peers={j["through"]})
+            except DeployError:
+                cluster.refuse(ctl, identity)  # not let in after all: its setup may have sent the key elsewhere
+                raise
             setup.commit(dep["hostname"], "join")
             state.set_secret(name, "setup_key", "")
             dep["committed"] = True
@@ -1075,8 +1153,10 @@ def _advance_join(name: str, dep: dict) -> None:
             cluster.make_site(ctl, j["site"]["id"], j["site"]["name"])  # in case the cluster named it first
             dep["site_made"] = True
         if j.get("route_network"):
-            done["routing"] = bootstrap.add_site_range(ctl, name, dep["hostname"], dep["network"]["cidr"], j["site"]["id"])
+            # Recorded before it is made, so that removal can find it whatever happens next.
             dep["site_range"] = bootstrap._stable_id(name, f"range:{ipaddress.ip_network(dep['network']['cidr'], strict=False)}")
+            state.save(name, dep)
+            done["routing"] = bootstrap.add_site_range(ctl, name, dep["hostname"], dep["network"]["cidr"], j["site"]["id"])
         cloud, ctx = _connect(dep)
         cloud.open_tunnel(ctx, name, dep["firewall"], _ids(dep)["dep_id"])
         dep["bootstrap"] = done
@@ -1364,7 +1444,8 @@ def _leave_cluster(name: str, dep: dict, removed: list[str]) -> str | None:
             if found:
                 member = {"controller_id": dep["identity"]["controller_id"], "device_id": dep["identity"]["device_id"]}
         if member:
-            removed += cluster.remove(ctl, member["controller_id"], member["device_id"])
+            removed += cluster.remove(ctl, member["controller_id"], member["device_id"],
+                                      (dep.get("identity") or {}).get("public_key"))
 
         def in_use(site_id: str) -> bool:
             return any(str(c.get("site_id")) == str(site_id) for c in cluster.controllers(ctl))
