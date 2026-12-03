@@ -176,6 +176,7 @@ class FakeJoinSetup:
                 value = message["value"]
                 self.world["psk"] = value.get("psk", self.world.get("psk"))
                 self.world["site"] = value["site_configuration"]["value"]
+                current["site_configuration"] = value["site_configuration"]
             elif message["type"] == "checkin":
                 peer = message["value"]
                 if self.world.get("psk") != self.fake.key:
@@ -229,7 +230,8 @@ def k2(monkeypatch):
     fake.world = {
         "log": [], "live": True, "committed": False,
         "state": {"hostname": {"value": "bt0", "public_ip": ADDRESS, "test_ok": True, "ready_to_dns": False},
-                  "domain": "brave-copper-1234.bowtie.direct", "tls_ok": True,
+                  "domain": "brave-copper-1234.bowtie.direct", "tls_ok": True, "tls": "acme",
+                  "site_configuration": {"type": "new"}, "sso_files": [],
                   "network_options": {"ens5": ["172.31.5.9/20"]}, "join": {},
                   "device": {"id": NEW_DEVICE, "controller_id": NEW, "public_key": NEW_KEY, "state": "accepted"}},
     }
@@ -717,6 +719,15 @@ def test_a_change_after_approval_rejects_it_again_and_it_does_not_join(k2):
     assert "first admin accounts" in status["problem"]
     assert k2.devices[NEW_DEVICE]["state"] == "rejected"
     assert not any(e[0] == "commit" for e in k2.world["log"] if isinstance(e, tuple))
+
+
+def test_a_join_set_up_for_another_site_is_not_approved(k2):
+    _plan()
+    _apply()
+    _until("joining")
+    k2.world["meddle"] = [lambda st: st.update(site_configuration={"type": "existing", "value": SITE_EAST})]
+    status = deploy.status("west-2")
+    assert "the site it is set up for" in status["problem"] and _writes(k2) == []
 
 
 def test_a_peer_that_redirects_is_refused_at_planning(k2):
