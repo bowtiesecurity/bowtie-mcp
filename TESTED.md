@@ -6,35 +6,54 @@ Controller and client release: 26.11.003. Dates: 2026-12-01 and 2026-12-02.
 
 ## 0.2.1: what changed and what has been run
 
-0.2.1 is a hardening release after two security reviews of 0.2.0. It changes
-how the client is installed, how this computer is recognised, how plans and
-changes are bound to what was shown, how cloud resources are found and
-removed, and how a new Controller is reached while it is set up.
+0.2.1 is a hardening release after three rounds of security review of 0.2.0.
+It changes how the client is installed, how this computer is recognised, how
+plans and changes are bound to what was shown, how cloud resources and DNS
+records are found and removed, and how a new Controller is reached while it
+is set up.
 
-Run against real things on 2026-12-02, with the code as released (lab AWS
+Run against real things on 2026-12-02 with the code as released (lab AWS
 account, Controller and client release 26.11.003):
 
 | Path | Result |
 |---|---|
-| Deploy on AWS, own domain | Plan, apply with the plan id, ready in about 2.5 minutes. A wrong plan id is refused. Every resource carries the deployment's own id. The admin sign-in went only to the reserved address, with the certificate checked against the name. The tunnel port opened only once the Controller's rules were set. |
+| Deploy on AWS, own domain | Plan, apply with the plan id, ready in about 3 minutes. The Controller confirmed its access rules were in force before the tunnel port was opened. |
+| Linux client (Ubuntu 24.04, headless) | Installed in 18 seconds. The computer recognised itself as the Controller's waiting device, with Linux confirming that the Bowtie service, running as root, held the connection the answer came on. Approved after the same checks at apply; the tunnel came up. |
+| Something else answering on the client's port (Linux) | With the client stopped and an ordinary user's program answering in its place, nothing was believed and nothing was prepared for approval. |
+| A client that is already set up (Linux) | A file in the form the client's own window writes, naming another Controller, was refused by the administrator step itself; the folder cannot be read without administrator rights there. A reinstall beside a settings file that names no Controller went ahead and stayed connected. |
+| Remove the deployment | The record's lifetime was first raised by hand to 240 seconds. The record went, Route 53 reported it gone from all its name servers about 30 seconds later, and the tool kept everything else and said when to come back. Called again, it released the address 243 seconds after that report. Nothing remained in the account. |
+| Windows 11, checks only | Run in a temporary folder with the installed client left alone. The administrator step parses. Windows reports the Bowtie service as holding a connection to the real client's port, and not a listener of our own. The configuration rule gave the expected answer in 40 of 40 cases, the same cases the other two implementations are tested with. The configuration is put back when the installer fails or cannot be started. |
+| macOS 26, checks only | macOS reports the Bowtie service as holding a connection to a real client's port, and not a listener of the user's own. The configuration rule finds the file a client set up through its own window keeps. |
+| The release's lock file | Built as the workflow builds it: installs by hash into an empty environment and starts the server. A wheel with any other hash is refused. |
+
+Run the same day on the code before the last round of review changes:
+
+| Path | Result |
+|---|---|
 | Changes on a live Controller | A single change and a three-step rule change were prepared and applied. The state mark stayed steady while nothing changed. A second apply of the same change is refused, and so is an apply from another server process. |
-| Linux client (Ubuntu 24.04, headless) | Installed in 33 seconds: signature checked with the system's gpgv, administrator step through sudo. The computer recognised itself as the Controller's waiting device by id and key, was approved after the checks at apply, and reached the Controller's private address through the tunnel. A second Controller was refused by the administrator step itself. A reinstall kept it connected. Nothing was left behind. |
-| Windows client (Windows 11) | Installed in 15 seconds through the elevated step, signature checked. The state folder got an owner-only access list. Recognition, approval and the tunnel ran earlier the same day, before the last changes to approval. |
-| Remove the deployment | The DNS record went first, the zone confirmed it, and the address was given up a minute later. Nothing remained in the account. |
-| Administrator step on macOS, checks only | Run as root on a Mac without installing: accepts Bowtie's package, refuses one with a payload byte changed, refuses another signer, and refuses a Mac whose client belongs to another Controller. |
+| Windows client (Windows 11) | Installed in 15 seconds through the elevated step, signature checked; the state folder got an owner-only access list. Recognition, approval and the tunnel ran on a still earlier revision. The administrator step has changed since (see the Windows checks above). |
+| Administrator step on macOS, checks only | Run as root on a Mac without installing: accepts Bowtie's package, refuses one with a payload byte changed and refuses another signer. |
 | Administrator step for RPM, checks only | With rpm 4.18 and rpm 6.1: accepts Bowtie's package; refuses a changed one, one with its signature removed, another key and a wrong hash. |
 | Signature checks | Bowtie's published macOS, Windows, Debian and RPM installers are accepted. Forged Debian archives with an extra member are refused. |
 | HTTP mode | A real MCP client connects with the token and lists the tools; without it, with a wrong one, or with a foreign Host or Origin, it is refused. |
-| The release steps | The publish job's build and test steps were run locally from hash-pinned wheels; the built wheel passed every test. |
+
+Found by running it, and fixed:
+
+- A client that is waiting for approval has no tunnel key to read from its command line, so the computer could not be recognised that way. Its local status interface is used instead.
+- A client set up through its own window keeps its Controller in a `.toml` file. Only `.conf` files were looked at, so `install_client` would have added a second organization to such a computer and stopped its client working. 0.2.0 has this fault.
+- The sign-in cookie was lost on the connection used while a Controller is set up.
+- The names on Bowtie's Windows certificate and the wording of newer `rpm` releases were not what the first checks expected.
 
 Not run against anything real in 0.2.1:
 
-- Anything on Google Cloud. The same changes were made there as on AWS and are covered only by tests.
-- A full client install on macOS. The checking half of the administrator step ran there as root; the install itself and the password prompt did not.
-- Recognition and approval on Windows with the final code. The second Windows run met another test on the same laptop and was stopped.
+- Anything on Google Cloud. The same changes were made there as on AWS and are covered only by tests. Cloud DNS reports a change as sent to its name servers, not as served by them, so two more minutes are allowed there before a record's lifetime starts to count.
+- A client install on Windows with the administrator step as released, and recognition and approval there. The laptop was in use by another test, so only the checks above were run.
+- A full client install on macOS. The checks ran there; the install itself and the password prompt did not.
 - An RPM install, as opposed to its checks.
 - A bowtie.direct deployment. Where a Controller does not offer its temporary certificate on its bare address, setup now stops; in 0.2.0 that case continued unencrypted.
 - A record made by 0.2.0. The refusal to change its cloud resources is covered only by tests.
+- The rule that keeps state inside the user's folder on Windows.
+- The release workflow's signing step and the lock file on a release page. The first release will be the first time they run.
 
 ## Run for real with 0.2.0
 
@@ -82,4 +101,4 @@ The deploy, client and rule-change modules were tested under another package nam
 
 ## Automated
 
-372 tests, passing on Python 3.11, 3.12 and 3.13 against the built wheel. They use `pytest-httpx`, a stand-in controller whose answers were corrected to match a live one, and local TLS servers. `tests/test_hardening.py` has a test for each property the security reviews found broken.
+478 tests, passing on Python 3.11, 3.12 and 3.13 against the built wheel, and with outside network access blocked. They use `pytest-httpx`, a stand-in controller whose answers were corrected to match a live one, local TLS servers, and a real listener on a loopback port. `tests/test_hardening.py` has a test for each property the security reviews found broken. The administrator step's configuration rule is run through `/bin/sh` on the same cases as the rule in Python.

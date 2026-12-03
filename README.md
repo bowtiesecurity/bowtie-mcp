@@ -185,11 +185,12 @@ This listens on `127.0.0.1:8080` and serves Streamable HTTP at `http://127.0.0.1
 - A dry run of a rule change is worked out here, not by the controller.
 - Approval prompts are your MCP client's. The server binds each apply to exactly what was shown, but it cannot tell whether a person or the model answered.
 - A deployment made with version 0.2.0 gets no cloud changes from this version: it could not prove which resources were its own. `destroy_deployment` lists what its record points to for you to remove in the cloud console.
-- Removing a deployment takes about a minute longer than the cloud needs: the address is kept until its DNS record has expired everywhere.
+- Removing a deployment waits for DNS. The record goes first, the DNS provider confirms it is gone from its name servers, and the address is kept for the record's lifetime after that. With the lifetime these tools set, that is a minute or two inside the call. If someone raised the lifetime, `destroy_deployment` removes the record, says how long to wait, and finishes when called again.
 - Right after `install_client`, the client can take a minute to register. `enroll_this_device` says so and can be called again.
 - No Azure. Linux client packages are x86_64 only.
-- A computer's client belongs to one organization. If it is already set up for another controller, `install_client` changes nothing and says so.
-- If the client on this computer is not waiting for approval on the Controller, `enroll_this_device` approves nothing and asks you to approve the device in the Controller's web console.
+- A computer's client belongs to one organization. If its configuration folder already names a controller in any file other than the one these tools write, `install_client` changes nothing and says so. That covers a client set up for another controller, by hand, or through its own window.
+- If the client on this computer is not waiting for approval on the Controller, `enroll_this_device` approves nothing and asks you to approve the device in the Controller's web console. The same happens when something answers on the client's local status port and the operating system does not show it to be the Bowtie service.
+- On Windows, state is kept only inside your own user folder.
 - The tool list is long (69). Clients that load every tool up front may need some switched off.
 
 ## Diagnostics
@@ -198,18 +199,19 @@ Raw output never goes back to the model. Installer messages are kept in `~/.bowt
 
 ## Pinning
 
-`uvx bowtie-mcp` runs the newest release with the newest dependencies that fit. To stay on a release you have reviewed, name it: `uvx bowtie-mcp==0.2.1`.
+`uvx bowtie-mcp` runs the newest release with the newest dependencies that fit, as PyPI serves them. To stay on a release you have reviewed, name it: `uvx bowtie-mcp==0.2.1`.
 
-To also fix every dependency to the versions the release was tested with, each checked against its hash and installed only as a ready-built wheel:
+To install exactly what a release was tested as, use its lock file. It names this package and every dependency by hash. The release workflow builds it, installs from it and starts the server before anything is published, attaches it to the GitHub release, and signs a record that it and the published files came from that workflow run:
 
 ```bash
+gh release download v0.2.1 --repo bowtiesecurity/bowtie-mcp --pattern 'bowtie-mcp-0.2.1.lock'
+gh attestation verify bowtie-mcp-0.2.1.lock --repo bowtiesecurity/bowtie-mcp \
+  --signer-workflow bowtiesecurity/bowtie-mcp/.github/workflows/publish.yml
 python -m venv ~/.bowtie-mcp-venv
-~/.bowtie-mcp-venv/bin/pip install --require-hashes --only-binary :all: \
-  -r https://raw.githubusercontent.com/bowtiesecurity/bowtie-mcp/v0.2.1/requirements/runtime.txt
-~/.bowtie-mcp-venv/bin/pip install --no-deps bowtie-mcp==0.2.1
+~/.bowtie-mcp-venv/bin/pip install --require-hashes --only-binary :all: -r bowtie-mcp-0.2.1.lock
 ```
 
-Then give your MCP client `~/.bowtie-mcp-venv/bin/bowtie-mcp` as the command. Releases are published from GitHub by PyPI Trusted Publishing, with an attestation that ties each file to the workflow run that built it.
+Then give your MCP client `~/.bowtie-mcp-venv/bin/bowtie-mcp` as the command. pip refuses any file, this package's included, whose hash is not the one in the lock file. Releases reach PyPI through Trusted Publishing from the same workflow, so no long-lived PyPI token is involved.
 
 ## Development
 
