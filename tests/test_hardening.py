@@ -340,3 +340,191 @@ def test_what_is_written_to_the_diagnostics_file_and_the_change_record_is_cleane
 def test_a_preview_says_which_fields_it_hides():
     assert redact.hidden_fields({"name": "smtp", "password": "x", "nested": [{"api_key": "y", "port": 25}]}) == [
         "password", "nested[0].api_key"]
+
+
+# -- what is approved is what is sent ---------------------------------------------------------
+
+
+def _staged(wired, monkeypatch, calls, **extra):
+    from bowtie_mcp import server
+
+    conn = connection.resolve(wired)
+    client = AsyncMock(spec=BowtieClient)
+    client.connection = conn
+    monkeypatch.setattr(server, "_get_client", lambda c=None: client)
+    return conn, client, app_mod.stage(conn, "tool", "do the thing", {"summary": "short"}, calls, **extra)
+
+
+def test_a_preview_shows_every_field_that_will_be_sent(wired, monkeypatch):
+    body = {"name": "Office", "servers": ["10.0.0.53"], "unusual_extra": {"deep": [1, 2, 3]}}
+    _conn, _client, staged = _staged(wired, monkeypatch, [["upsert_dns_config", [body]]], fingerprint="x")
+    assert staged["would_do"][0]["sends"] == [{"call": "upsert_dns_config", "with": [body]}]
+
+
+def test_a_preview_that_hides_a_value_says_so(wired, monkeypatch):
+    body = {"name": "smtp", "password": "hunter2-long-enough"}
+    _conn, _client, staged = _staged(wired, monkeypatch, [["upsert_dns_config", [body]]], fingerprint="x")
+    assert staged["would_do"][0]["sends"][0]["with"] == [{"name": "smtp", "password": "<hidden>"}]
+    assert any("does not show" in w and "password" in w for w in staged["warnings"])
+
+
+def test_a_very_long_value_is_shown_by_size_hash_and_beginning(wired, monkeypatch):
+    contents = "ads.example.com\n" * 500
+    _conn, _client, staged = _staged(wired, monkeypatch, [["upsert_dns_block_list", [{"name": "ads", "contents": contents}]]], fingerprint="x")
+    shown = staged["would_do"][0]["sends"][0]["with"][0]["contents"]
+    assert shown["length"] == len(contents) and len(shown["sha256"]) == 64 and shown["begins"].startswith("ads.example.com")
+
+
+@pytest.mark.parametrize("decisions", [
+    [{"serial": "C02ABC", "enforce_state": "accepted", "is_admin": True}],   # a field these tools do not know
+    [{"serial": "C02ABC"}],                                                   # a field missing
+    [{"serial": "C02ABC", "enforce_state": "approved"}],                      # not one of the allowed values
+    [{"serial": "C02ABC", "enforce_state": "accepted", "device_id": "../../user"}],
+    [{"serial": "line one\nline two", "enforce_state": "accepted"}],
+    "not a list", [],
+])
+async def test_device_decisions_have_only_the_fields_these_tools_know(mock_client, decisions):
+    from bowtie_mcp import server
+
+    answer = json.loads(json.dumps(await server.update_auth_decisions(decisions=decisions)))
+    assert "error" in answer and "change_id" not in answer
+
+
+async def test_collection_members_have_only_the_fields_these_tools_know(mock_client):
+    from bowtie_mcp import server
+
+    good = [{"name": "Web", "location": {"type": "ip", "value": "10.0.1.5"}}]
+    staged = await server.add_collection_members(collection_id=UUID, members=good)
+    sent = staged["would_do"][0]["sends"][0]["with"]
+    assert sent[0] == UUID and set(sent[1][0]) == {"name", "location", "id", "comment"}
+    for bad in ([{"name": "Web", "location": {"type": "ip", "value": "10.0.1.5"}, "owner": "x"}],
+                [{"name": "Web", "location": {"type": "file", "value": "/etc/passwd"}}],
+                [{"name": "Web", "location": {"type": "ip", "value": "10.0.1.5", "extra": 1}}]):
+        assert "error" in await server.add_collection_members(collection_id=UUID, members=bad)
+    assert "error" in await server.add_collection_members(collection_id="x/../y", members=good)
+
+
+def test_a_decision_about_a_device_is_rechecked_like_any_other_device_change():
+    from bowtie_mcp import server
+
+    assert server.devices_touched("update_auth_decisions", [[{"serial": "a", "device_id": UUID}, {"serial": "b"}]]) == [UUID]
+
+
+# -- a single change is checked against the state it was prepared for ----------------------------
+
+
+def test_a_single_change_is_refused_if_the_controller_changed_meanwhile(wired, fake, monkeypatch):
+    conn = connection.resolve(wired)
+    mark = app_mod.state_fingerprint(conn)
+    assert mark and mark == app_mod.state_fingerprint(conn)  # steady while nothing changes
+    _conn, client, staged = _staged(wired, monkeypatch, [["upsert_dns_config", [{"name": "Office"}]]], fingerprint=mark)
+    fake.devices[LAPTOP_ID]["state"] = "accepted"  # someone approved a device in the web console meanwhile
+    answer = _call("apply_change", {"change_id": staged["change_id"]})
+    assert "changed since" in answer["error"]
+    client.upsert_dns_config.assert_not_called()
+
+
+def test_a_change_to_dns_or_sites_counts_as_a_change(wired, fake):
+    conn = connection.resolve(wired)
+    before = app_mod.state_fingerprint(conn)
+    fake.dns["d1"] = {"id": "d1", "name": "corp.example", "servers": ["10.0.0.53"]}
+    after_dns = app_mod.state_fingerprint(conn)
+    fake.ranges.append({"range": "10.9.0.0/16"})
+    assert len({before, after_dns, app_mod.state_fingerprint(conn)}) == 3
+
+
+def test_state_that_cannot_be_read_stops_a_proposal_instead_of_counting_as_empty(wired, fake):
+    fake.fail_on = "/collection"
+    answer = _call("propose_change", {"changes": [{"kind": "resource", "op": "upsert", "name": "Wiki", "location": "10.0.0.5"}]})
+    assert "error" in answer and "change_id" not in answer
+
+
+# -- enrolling this computer, at the moment of approval --------------------------------------------
+
+
+def _enroll(wired, fake, monkeypatch):
+    from bowtie_mcp import server
+
+    monkeypatch.setattr(local_client, "local_pending_device", lambda hostname: {"id": LAPTOP_ID, "public_key": LAPTOP_KEY})
+    client = AsyncMock(spec=BowtieClient)
+    client.connection = connection.resolve(wired)
+    client.get_device.side_effect = lambda device_id: dict(fake.devices[device_id])
+    monkeypatch.setattr(server, "_get_client", lambda c=None: client)
+    staged = _call("enroll_this_device", {"name": wired, "wait_seconds": 0})
+    assert staged["would_do"][0]["details"]["tunnel_public_key"] == LAPTOP_KEY
+    return client, staged
+
+
+def test_approval_is_refused_if_the_device_has_another_key_by_then(wired, fake, monkeypatch):
+    client, staged = _enroll(wired, fake, monkeypatch)
+    fake.devices[LAPTOP_ID]["public_key"] = "b3RoZXIta2V5LW5vdC1vbi10aGUtY29udHJvbGxlcjAwMDA="
+    answer = _call("apply_change", {"change_id": staged["change_id"]})
+    assert "Nothing was approved" in answer["error"]
+    client.change_device_state.assert_not_called()
+
+
+def test_approval_is_refused_if_this_computers_client_no_longer_reports_that_device(wired, fake, monkeypatch):
+    client, staged = _enroll(wired, fake, monkeypatch)
+    monkeypatch.setattr(local_client, "local_pending_device", lambda hostname: None)
+    answer = _call("apply_change", {"change_id": staged["change_id"]})
+    assert "Nothing was approved" in answer["error"]
+    client.change_device_state.assert_not_called()
+
+
+# -- proposals on disk ---------------------------------------------------------------------------
+
+
+def test_a_proposal_edited_on_disk_is_not_carried_out(wired, monkeypatch):
+    _conn, client, staged = _staged(wired, monkeypatch, [["upsert_dns_config", [{"name": "Office"}]]], fingerprint=None)
+    path = state.home() / "deployments" / f"{wired}.proposals.json"
+    stored = json.loads(path.read_text())
+    stored[staged["change_id"]]["calls"] = [["delete_user", [UUID]]]  # still a call these tools make
+    path.write_text(json.dumps(stored))
+    answer = _call("apply_change", {"change_id": staged["change_id"]})
+    assert "changed on disk" in answer["error"]
+    client.delete_user.assert_not_called()
+
+
+def test_a_proposal_prepared_by_another_session_is_not_carried_out(wired, monkeypatch):
+    _conn, client, staged = _staged(wired, monkeypatch, [["upsert_dns_config", [{"name": "Office"}]]], fingerprint=None)
+    monkeypatch.setattr(state, "_SEAL_KEY", b"k" * 32)  # as a different server process would have
+    answer = _call("apply_change", {"change_id": staged["change_id"]})
+    assert "not prepared in this session" in answer["error"]
+    client.upsert_dns_config.assert_not_called()
+
+
+def test_only_so_much_can_wait_for_approval(monkeypatch):
+    for index in range(state.MAX_PROPOSALS):
+        state.add_proposal("acme", f"c{index}", {"created": 1.0}, 1800, 1.0)
+    with pytest.raises(state.StateError, match="Too many changes"):
+        state.add_proposal("acme", "one-more", {"created": 1.0}, 1800, 1.0)
+    state.add_proposal("acme", "later", {"created": 5000.0}, 1800, 5000.0)  # the old ones have lapsed
+    with pytest.raises(state.StateError, match="too large"):
+        state.add_proposal("other", "big", {"created": 1.0, "calls": ["x" * (state.MAX_PROPOSAL_BYTES + 1)]}, 1800, 1.0)
+
+
+# -- where state is kept ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permissions")
+def test_state_is_not_kept_beneath_a_folder_other_users_can_change(tmp_path, monkeypatch):
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    os.chmod(shared, 0o777)
+    monkeypatch.setenv("BOWTIE_MCP_HOME", str(shared / "state"))
+    with pytest.raises(state.StateError, match="Other users can change"):
+        state.home()
+    os.chmod(shared, 0o1777)  # like /tmp: only an entry's owner can move it
+    assert state.home() == shared / "state"
+
+
+@pytest.mark.parametrize("sddl, private", [
+    ("O:S-1-5-21-1-2-3-1001G:S-1-5-21-1-2-3-513D:PAI(A;OICI;FA;;;S-1-5-21-1-2-3-1001)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", True),
+    ("O:BAG:SYD:PAI(A;OICI;FA;;;S-1-5-21-1-2-3-1001)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)", False),  # Users can read
+    ("O:BAG:SYD:PAI(A;OICI;FA;;;WD)", False),                                                                        # Everyone
+    ("O:BAG:SYD:AI(A;OICI;FA;;;S-1-5-21-1-2-3-1001)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", False),                        # still inherits
+    ("O:BAG:SYD:PAI(A;OICI;FA;;;S-1-5-21-9-9-9-1002)", False),                                                        # someone else
+    ("O:BAG:SYD:P", False),
+])
+def test_a_windows_access_list_is_private_only_if_it_names_nobody_else(sddl, private):
+    assert state.windows_owner_only(sddl, "S-1-5-21-1-2-3-1001") is private

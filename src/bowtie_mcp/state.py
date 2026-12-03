@@ -13,10 +13,14 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import stat
+import subprocess
 import tempfile
 from pathlib import Path
 
@@ -51,8 +55,79 @@ def _own_private_dir(path: Path) -> Path:
     return path
 
 
+def _check_above(path: Path) -> None:
+    """No other user may be able to swap the state folder, or any folder
+    above it, for one of their own. A folder like /tmp, where only the owner
+    of an entry can move it, is fine."""
+    me = os.getuid()
+    for parent in Path(os.path.realpath(path)).parents:
+        info = os.stat(parent)
+        if info.st_uid not in (0, me):
+            raise StateError(f"{parent} belongs to another user, so state is not kept beneath it.")
+        if info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX:
+            raise StateError(
+                f"Other users can change {parent}, so state is not kept beneath it. Point "
+                "BOWTIE_MCP_HOME at a place only you can write."
+            )
+
+
+# Sets the folder's access list to exactly the user, the system and the
+# administrators, inheriting nothing, and prints the result for checking.
+_WINDOWS_OWNER_ONLY = (
+    "$me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; "
+    "$acl = New-Object System.Security.AccessControl.DirectorySecurity; "
+    "$acl.SetAccessRuleProtection($true, $false); "
+    "foreach ($sid in @($me, 'S-1-5-18', 'S-1-5-32-544')) { "
+    "$rule = New-Object System.Security.AccessControl.FileSystemAccessRule("
+    "(New-Object System.Security.Principal.SecurityIdentifier($sid)), 'FullControl', "
+    "'ContainerInherit,ObjectInherit', 'None', 'Allow'); $acl.AddAccessRule($rule) }; "
+    "Set-Acl -LiteralPath $env:BOWTIE_MCP_DIR -AclObject $acl; "
+    "Write-Output $me; Write-Output (Get-Acl -LiteralPath $env:BOWTIE_MCP_DIR).Sddl"
+)
+_windows_checked: set[str] = set()
+
+
+def _windows_private(path: Path) -> None:
+    """On Windows a folder's mode bits mean little: what counts is its access
+    list, and whether the folder is a link to somewhere else. Done once for
+    the state folder; everything inside inherits from it."""
+    key = str(path)
+    if key in _windows_checked:
+        return
+    if getattr(os.lstat(path), "st_file_attributes", 0) & 0x400:  # FILE_ATTRIBUTE_REPARSE_POINT
+        raise StateError(f"{path} is a link to somewhere else; state is not kept behind one.")
+    shell = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+    try:
+        done = subprocess.run(
+            [shell, "-NoProfile", "-NonInteractive", "-Command", _WINDOWS_OWNER_ONLY],
+            capture_output=True, text=True, timeout=60, env={**os.environ, "BOWTIE_MCP_DIR": key},
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise StateError(f"{path} could not be made private ({type(exc).__name__}).") from None
+    lines = [line.strip() for line in done.stdout.splitlines() if line.strip()]
+    if done.returncode != 0 or len(lines) != 2 or not windows_owner_only(lines[1], lines[0]):
+        raise StateError(f"{path} could not be made private to you, so nothing is kept there.")
+    _windows_checked.add(key)
+
+
+def windows_owner_only(sddl: str, me: str) -> bool:
+    """True if an access list, in Windows' own notation, is protected from
+    inheritance and names nobody but this user, the system and administrators."""
+    dacl = sddl.split("D:", 1)[-1].split("S:", 1)[0]
+    entries = re.findall(r"\(([^()]*)\)", dacl)
+    flags = dacl.split("(", 1)[0]
+    who = {entry.split(";")[-1] for entry in entries}
+    return "P" in flags and bool(entries) and who <= {me, "SY", "BA", "S-1-5-18", "S-1-5-32-544"}
+
+
 def home() -> Path:
-    return _own_private_dir(Path(os.environ.get("BOWTIE_MCP_HOME", Path.home() / ".bowtie-mcp")))
+    path = Path(os.environ.get("BOWTIE_MCP_HOME", Path.home() / ".bowtie-mcp"))
+    folder = _own_private_dir(path)
+    if _POSIX:
+        _check_above(folder)
+    else:
+        _windows_private(folder)
+    return folder
 
 
 def private_dir(*parts: str) -> Path:
@@ -305,6 +380,36 @@ def read_changes(name: str, limit: int = 20) -> list[dict]:
 # -- staged proposals ---------------------------------------------------------
 
 
+# A proposal is sealed with a key that exists only in this server process.
+# What comes back from disk is carried out only if the seal still fits: it
+# was prepared here, in this session, and has not been edited since.
+_SEAL_KEY = secrets.token_bytes(32)
+# Preparing a change needs no approval, so what can be kept is bounded.
+MAX_PROPOSAL_BYTES = 1024 * 1024
+MAX_PROPOSALS = 20
+MAX_PROPOSALS_BYTES = 8 * 1024 * 1024
+
+
+def _seal(record: dict) -> str:
+    body = json.dumps(
+        {k: v for k, v in record.items() if k != "seal"}, sort_keys=True, separators=(",", ":"), default=str
+    )
+    return hmac.new(_SEAL_KEY, body.encode(), hashlib.sha256).hexdigest()
+
+
+def _unsealed(record: dict | None) -> dict | None:
+    if record is None:
+        return None
+    record = dict(record)
+    seal = str(record.pop("seal", ""))
+    if not hmac.compare_digest(seal, _seal(record)):
+        raise StateError(
+            "That proposal was not prepared in this session, or was changed on disk. Nothing was "
+            "changed; make the request again."
+        )
+    return record
+
+
 def _proposals(name: str) -> dict:
     text = _read(_side_file(name, "proposals.json"))
     return json.loads(text) if text else {}
@@ -312,14 +417,23 @@ def _proposals(name: str) -> dict:
 
 def add_proposal(name: str, change_id: str, record: dict, keep_seconds: float, now: float) -> None:
     """Store a proposal and drop the ones that have lapsed."""
+    record = {**record, "seal": _seal(record)}
+    size = len(json.dumps(record, default=str))
+    if size > MAX_PROPOSAL_BYTES:
+        raise StateError("That change is too large to keep for approval. Make it in smaller parts.")
     with _locked():
         kept = {k: v for k, v in _proposals(name).items() if now - v.get("created", 0) < keep_seconds}
+        if len(kept) >= MAX_PROPOSALS or sum(len(json.dumps(v, default=str)) for v in kept.values()) + size > MAX_PROPOSALS_BYTES:
+            raise StateError(
+                "Too many changes are already waiting for approval here. Apply them or let them "
+                "lapse (30 minutes) before preparing more."
+            )
         kept[change_id] = record
-        _write(_side_file(name, "proposals.json"), json.dumps(kept, indent=2, sort_keys=True))
+        _write(_side_file(name, "proposals.json"), json.dumps(kept, indent=2, sort_keys=True, default=str))
 
 
 def peek_proposal(name: str, change_id: str) -> dict | None:
-    return _proposals(name).get(change_id)
+    return _unsealed(_proposals(name).get(change_id))
 
 
 def take_proposal(name: str, change_id: str) -> dict | None:
@@ -329,8 +443,8 @@ def take_proposal(name: str, change_id: str) -> dict | None:
         proposals = _proposals(name)
         record = proposals.pop(change_id, None)
         if record is not None:
-            _write(_side_file(name, "proposals.json"), json.dumps(proposals, indent=2, sort_keys=True))
-        return record
+            _write(_side_file(name, "proposals.json"), json.dumps(proposals, indent=2, sort_keys=True, default=str))
+    return _unsealed(record)
 
 
 # -- diagnostics for the user ---------------------------------------------------

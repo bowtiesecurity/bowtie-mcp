@@ -7,6 +7,7 @@ their credentials and to their own controller. Bowtie hosts no part of it.
 from __future__ import annotations
 
 import functools
+import hashlib
 import inspect
 import time
 import uuid
@@ -15,7 +16,7 @@ from typing import Any
 import httpx
 from mcp.server.mcpserver import MCPServer
 
-from . import deploy, local_client, policy, state, validate, wizard
+from . import deploy, local_client, policy, redact, state, validate, wizard
 from .connection import Connection, NoController, resolve
 from .controller import Controller, ControllerError, scrub
 
@@ -116,14 +117,61 @@ def controller_for(conn: Connection, transport: httpx.BaseTransport | None = Non
 # -- single-step changes, staged ----------------------------------------------------
 
 
+def state_fingerprint(conn: Connection) -> str | None:
+    """A mark of the Controller's rules, people, devices, DNS and sites as
+    they stand. A change prepared against one state is not carried out
+    against another. None for a sign-in that cannot read them."""
+    if conn.api_key:
+        return None
+    ctl = controller_for(conn)
+    try:
+        snap = policy.snapshot(ctl)
+        return policy.fingerprint(snap, policy.memberships(ctl, snap))
+    finally:
+        ctl.close()
+
+
+def _shown(value: Any) -> Any:
+    """A value as the preview shows it: whole, unless it is very long, in
+    which case its size, its hash and how it begins."""
+    if isinstance(value, dict):
+        return {key: _shown(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_shown(item) for item in value]
+    if isinstance(value, str) and len(value) > 2000:
+        return {
+            "length": len(value),
+            "sha256": hashlib.sha256(value.encode()).hexdigest(),
+            "begins": validate.display(value, 300),
+        }
+    return value
+
+
 def stage(
-    conn: Connection, tool_name: str, action: str, details: dict, calls: list, warnings: list | None = None
+    conn: Connection,
+    tool_name: str,
+    action: str,
+    details: dict,
+    calls: list,
+    warnings: list | None = None,
+    checks: list | None = None,
+    fingerprint: str | None = None,
 ) -> dict:
     """Keep a change the user has not agreed to yet. `calls` lists the API
-    client methods and arguments apply_change will run. The record is bound
-    to this Controller and this signed-in user."""
+    client methods and arguments apply_change will run, and the preview shows
+    every one of them in full: what is approved is what is sent. The record
+    is bound to this Controller and this signed-in user."""
     change_id = uuid.uuid4().hex[:12]
     now = time.time()
+    warnings = list(warnings or [])
+    hidden = redact.hidden_fields([args for _method, args in calls])
+    if hidden:
+        warnings.append(
+            "A value will be sent that this preview does not show, for: " + ", ".join(validate.display(h, 60) for h in hidden)
+        )
+    if fingerprint is None:
+        warnings.append("This sign-in cannot read the Controller's state, so a change made by someone else meanwhile will not be noticed.")
+    sends = [{"call": method, "with": _shown(scrub(args))} for method, args in calls]
     state.add_proposal(
         conn.label,
         change_id,
@@ -135,7 +183,9 @@ def stage(
             "action": action,
             "details": details,
             "calls": calls,
-            "warnings": warnings or [],
+            "warnings": warnings,
+            "checks": checks or [],
+            "fingerprint": fingerprint,
         },
         policy.PROPOSAL_SECONDS,
         now,
@@ -144,8 +194,8 @@ def stage(
         "change_id": change_id,
         "nothing_changed_yet": True,
         "controller": conn.host,
-        "would_do": [{"change": action, "details": details}],
-        "warnings": warnings or [],
+        "would_do": [{"change": action, "details": details, "sends": sends}],
+        "warnings": warnings,
         "next": (
             "Show the user exactly what would change, including any warnings. Only after they "
             f"agree, call apply_change('{change_id}'). The proposal lapses in 30 minutes."

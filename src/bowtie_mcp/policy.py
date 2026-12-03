@@ -70,8 +70,23 @@ def snapshot(ctl: Controller) -> dict:
     for key, path in (("device_groups", "/device_group"), ("collections", "/collection")):
         try:
             snap[key] = _by_id(ctl.get(path), key)
-        except Exception:
+        except ControllerError as exc:
+            # A Controller without the feature has nothing there. Any other
+            # failure leaves the state unknown, and unknown is not "empty".
+            if exc.status != 404:
+                raise
             snap[key] = {}
+    org = ctl.get("/organization") or {}
+    snap["dns"] = org.get("dns") or {}
+    snap["sites"] = {
+        str(site.get("id")): {
+            "name": site.get("name"),
+            "ranges": sorted(
+                str(r.get("range")) for r in (site.get("routeable_ranges_v4") or []) + (site.get("routeable_ranges_v6") or [])
+            ),
+        }
+        for site in org.get("sites") or [] if isinstance(site, dict)
+    }
     return snap
 
 
@@ -80,11 +95,9 @@ def memberships(ctl: Controller, snap: dict) -> dict:
     proposal is made or applied."""
     found = {}
     for group_id in snap["user_groups"]:
-        try:
-            answer = ctl.get(f"/group/{object_id(group_id)}/list") or {}
-            found[group_id] = sorted(str(u) for u in answer.get("users") or [])
-        except Exception:
-            found[group_id] = None
+        # A group that cannot be read stops the proposal: who is in it decides what a rule allows.
+        answer = ctl.get(f"/group/{object_id(group_id)}/list") or {}
+        found[group_id] = sorted(str(u) for u in answer.get("users") or [])
     return found
 
 
@@ -103,6 +116,8 @@ def fingerprint(snap: dict, members: dict | None = None) -> str:
         },
         "device_groups": snap.get("device_groups", {}),
         "collections": snap.get("collections", {}),
+        "dns": snap.get("dns", {}),
+        "sites": snap.get("sites", {}),
     }
     return hashlib.sha256(json.dumps(stable, sort_keys=True, default=str).encode()).hexdigest()[:32]
 

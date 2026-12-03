@@ -148,6 +148,7 @@ def enroll_this_device(name: str, wait_seconds: int = 40) -> dict:
         me = ctl.me()
     finally:
         ctl.close()
+    mark = _app.state_fingerprint(conn)
     device_id = validate.object_id(device.get("id"), "device id")
     user_id = validate.object_id(me.get("id"), "user id")
     label = validate.display(device.get("name") or device_id, 80)
@@ -163,10 +164,18 @@ def enroll_this_device(name: str, wait_seconds: int = 40) -> dict:
         "device_id": device_id,
         "operating_system": validate.display(device.get("device_os"), 40),
         "recognised_by": "the device id and tunnel key this computer's own client reports",
+        "tunnel_public_key": found["reported"]["public_key"],
         "assign_to": conn.signed_in_as,
     }
+    # Checked again when the change is applied: the same device, still
+    # waiting, under the same key, and still what this computer's client says it is.
+    checks = [{
+        "kind": "device_waiting", "id": device_id, "public_key": found["reported"]["public_key"],
+        "hostname": state.load(name)["hostname"],
+    }]
     return stage(
         conn, "enroll_this_device", f"approve this computer ({label}) and assign it to {conn.signed_in_as}",
         details, calls,
         ["Approving this computer lets it onto the network under the existing rules."],
+        checks=checks, fingerprint=mark,
     )

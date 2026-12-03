@@ -9,14 +9,16 @@ from __future__ import annotations
 
 import asyncio
 import datetime
-import os
 import re
 import time
 import uuid
 from typing import Any
+
+import anyio
 from urllib.parse import urlsplit
 
 from bowtie_mcp import redact, validate
+from bowtie_mcp import app as _app
 from bowtie_mcp.app import app, stage
 from bowtie_mcp.client import ApiError, BowtieClient
 from bowtie_mcp.connection import Connection, resolve
@@ -27,7 +29,6 @@ ToolResult = dict[str, Any] | list[Any]
 
 _clients: dict[str, BowtieClient] = {}
 # Automation and CI: carry out single-step changes at once instead of staging them.
-SKIP_CONFIRMATION = os.environ.get("BOWTIE_MCP_SKIP_CONFIRMATION", "").lower() == "true"
 
 # The only API client calls a staged change may make. apply_change refuses
 # anything else, whatever the stored record says.
@@ -80,7 +81,49 @@ def devices_touched(method: str, args: list) -> list[str]:
         return [str(args[0])]
     if method == "change_device_state":
         return [str(item.get("id")) for item in args[0]]
+    if method == "update_auth_decisions":
+        return [str(item["device_id"]) for item in args[0] if item.get("device_id")]
     return []
+
+
+def _typed(items: object, what: str, required: dict, optional: dict) -> list[dict]:
+    """A list of objects with exactly the fields these tools know. Each field
+    is checked; a field they do not know is refused, not passed along."""
+    if not isinstance(items, list) or not items or len(items) > 500:
+        raise Invalid(f"{what} must be a list of 1 to 500 objects.")
+    clean = []
+    for item in items:
+        if not isinstance(item, dict):
+            raise Invalid(f"Each of the {what} must be an object.")
+        unknown = set(item) - set(required) - set(optional)
+        missing = set(required) - set(item)
+        if unknown or missing:
+            problem = f"unknown field {validate.display(sorted(unknown)[0], 40)}" if unknown else f"missing field {sorted(missing)[0]}"
+            raise Invalid(f"Each of the {what} has only the fields {sorted({**required, **optional})}: {problem}.")
+        clean.append({key: {**required, **optional}[key](value) for key, value in item.items()})
+    return clean
+
+
+def _text(limit: int):
+    def check(value: object) -> str:
+        if not isinstance(value, str) or len(value) > limit or validate.display(value, limit) != value:
+            raise Invalid(f"Text fields are plain single-line text of at most {limit} characters.")
+        return value
+    return check
+
+
+def _one_of(*allowed: str):
+    def check(value: object) -> str:
+        if value not in allowed:
+            raise Invalid(f"Must be one of: {', '.join(allowed)}.")
+        return str(value)
+    return check
+
+
+def _location(value: object) -> dict:
+    if not isinstance(value, dict) or set(value) != {"type", "value"}:
+        raise Invalid('A location is {"type": ..., "value": ...} and nothing else.')
+    return {"type": _one_of("ip", "cidr", "dns", "collection")(value["type"]), "value": _text(253)(value["value"])}
 
 
 def _time_range(start: str, end: str) -> tuple[str, str]:
@@ -720,15 +763,12 @@ async def _change(
     warnings: list[str] | None = None,
 ) -> ToolResult:
     """Stage one API call for apply_change. Nothing is sent to the controller
-    here. With BOWTIE_MCP_SKIP_CONFIRMATION=true (automation, CI) the call is
-    carried out at once instead."""
+    here: every change is two calls, with nothing that turns the first into
+    the second."""
     try:
         client = _get_client()
-        if SKIP_CONFIRMATION:
-            for device_id in devices_touched(method, args):
-                await _refuse_controller(device_id, client)
-            return _ok(await getattr(client, method)(*args))
-        return stage(client.connection, tool_name, action, scrub(details), [[method, args]], warnings)
+        mark = await anyio.to_thread.run_sync(_app.state_fingerprint, client.connection)
+        return stage(client.connection, tool_name, action, scrub(details), [[method, args]], warnings, fingerprint=mark)
     except Exception as e:
         return _error(tool_name, e)
 
@@ -855,6 +895,14 @@ async def update_auth_decisions(decisions: list[dict]) -> ToolResult:
     Args:
         decisions: List of {serial, enforce_state} dicts. Optionally include device_id.
     """
+    try:
+        decisions = _typed(
+            decisions, "decisions",
+            {"serial": _text(128), "enforce_state": _one_of("accepted", "rejected", "retain")},
+            {"device_id": lambda v: validate.object_id(v, "device id"), "id": lambda v: validate.object_id(v, "id")},
+        )
+    except Invalid as e:
+        return _error("update_auth_decisions", e)
     return await _change(
         "update_auth_decisions",
         f"upsert {len(decisions)} auth decision(s)",
@@ -1047,9 +1095,18 @@ async def add_collection_members(collection_id: str, members: list[dict]) -> Too
         collection_id: The collection to add members to.
         members: List of member objects. IDs will be auto-generated if missing.
     """
+    try:
+        members = _typed(
+            members, "members",
+            {"name": _text(120), "location": _location},
+            {"id": lambda v: validate.object_id(v, "member id"), "comment": _text(300)},
+        )
+        collection_id = validate.object_id(collection_id, "collection id")
+    except Invalid as e:
+        return _error("add_collection_members", e)
     for m in members:
-        if "id" not in m:
-            m["id"] = str(uuid.uuid4())
+        m.setdefault("id", str(uuid.uuid4()))
+        m.setdefault("comment", "")
     return await _change(
         "add_collection_members",
         f"add {len(members)} member(s) to collection",

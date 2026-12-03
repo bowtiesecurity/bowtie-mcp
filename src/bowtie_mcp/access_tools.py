@@ -5,7 +5,10 @@ from __future__ import annotations
 
 import time
 
-from . import policy, redact, state, validate
+import anyio
+
+from . import local_client, policy, redact, state, validate
+from . import app as _app
 from .app import tool, with_controller
 from .connection import resolve
 
@@ -134,8 +137,39 @@ async def apply_change(change_id: str, deployment: str = "") -> dict:
             "make the request again."
         )
     if "steps" in record:
-        return with_controller(deployment, lambda ctl, _c: policy.apply_taken(ctl, conn.label, change_id, record))
+        # The Controller that was just checked against the proposal is the one that is used.
+        ctl = _app.controller_for(conn)
+        try:
+            return policy.apply_taken(ctl, conn.label, change_id, record)
+        finally:
+            ctl.close()
     return await _apply_calls(conn, change_id, record)
+
+
+async def _checks(conn, record: dict, client) -> None:
+    """What had to be true when the change was prepared must still be true."""
+    for check in record.get("checks") or []:
+        if check.get("kind") != "device_waiting":
+            raise policy.PolicyError("That proposal carries a condition these tools do not know. Nothing was changed.")
+        found = await client.get_device(validate.object_id(check.get("id"), "device id"))
+        device = found.get("device", found) if isinstance(found, dict) else {}
+        mine = await anyio.to_thread.run_sync(local_client.local_pending_device, str(check.get("hostname")))
+        if (
+            not isinstance(device, dict)
+            or device.get("public_key") != check.get("public_key")
+            or device.get("state") != "pending"
+            or mine != {"id": check.get("id"), "public_key": check.get("public_key")}
+        ):
+            raise policy.PolicyError(
+                "This computer's client no longer reports the device that was shown, or the Controller no "
+                "longer holds it waiting under the same key. Nothing was approved; run enroll_this_device again."
+            )
+    wanted = record.get("fingerprint")
+    if wanted and await anyio.to_thread.run_sync(_app.state_fingerprint, conn) != wanted:
+        raise policy.PolicyError(
+            "The controller's rules, users, devices, DNS or sites have changed since this was prepared. "
+            "Nothing was changed; make the request again so it is checked against the current state."
+        )
 
 
 async def _apply_calls(conn, change_id: str, record: dict) -> dict:
@@ -147,6 +181,7 @@ async def _apply_calls(conn, change_id: str, record: dict) -> dict:
         if method not in server.STAGED_CALLS:
             raise policy.PolicyError("That proposal names something these tools do not do. Nothing was changed.")
     client = server._get_client(conn)
+    await _checks(conn, record, client)
     done, failure, result = [], None, None
     try:
         for method, args in calls:

@@ -134,15 +134,16 @@ class TestStagedWrites:
         mock_client.delete_user.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_skip_confirmation_env_var(self, mock_client, monkeypatch):
+    async def test_nothing_turns_the_first_call_into_the_second(self, mock_client, monkeypatch):
         import bowtie_mcp.server as server_mod
         from bowtie_mcp.server import upsert_user
 
-        monkeypatch.setattr(server_mod, "SKIP_CONFIRMATION", True)
-        mock_client.upsert_user.return_value = {"id": "u1", "name": "Alice"}
+        # The switch 0.2.0 had for this is gone, and setting it does nothing.
+        monkeypatch.setenv("BOWTIE_MCP_SKIP_CONFIRMATION", "true")
+        assert not hasattr(server_mod, "SKIP_CONFIRMATION")
         result = decode_result(await upsert_user(name="Alice"))
-        assert "change_id" not in result and result["name"] == "Alice"
-        mock_client.upsert_user.assert_called_once()
+        assert result["nothing_changed_yet"] is True and result["change_id"]
+        mock_client.upsert_user.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_a_controller_is_never_assigned_to_a_user(self, mock_client):
