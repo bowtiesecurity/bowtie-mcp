@@ -173,11 +173,11 @@ def _sync_key(args) -> int:
         return 1
     state.set_secret(args.name, "sync_key", key)
     if verdict == "right":
-        print(f"{host} confirmed the key. It is stored in {state.secret_store()}.")
+        print("The Controller confirmed the key. It is stored with this deployment's admin sign-in.")
     else:
         print(
-            f"Stored in {state.secret_store()}. {host} could not confirm it (it may run a release older "
-            "than 26.10.001); a wrong key shows up when a new Controller cannot join."
+            "Stored with this deployment's admin sign-in. The Controller could not confirm it (it may run a "
+            "release older than 26.10.001); a wrong key shows up when a new Controller cannot join."
         )
     return 0
 
