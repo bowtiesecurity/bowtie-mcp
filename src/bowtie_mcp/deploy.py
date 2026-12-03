@@ -7,11 +7,14 @@ stopped, so a failed or interrupted step can simply be run again:
     bowtie.direct:  planned -> wizard_key -> wizard_name -> wizard_dns
                             -> wizard_admin -> booting -> ready
     joining a cluster (one more Controller for an existing deployment):
-                    planned -> awaiting_dns -> joining -> ready
+                    planned -> awaiting_dns -> join_key -> join_name -> join_dns
+                            -> join_ask -> joining -> ready
 """
 
 from __future__ import annotations
 
+import base64
+import binascii
 import ipaddress
 import re
 import secrets
@@ -34,6 +37,12 @@ SYNC_KEY_HOWTO = (
     "In their own terminal, the user runs `bowtie-mcp sync-key {cluster}` and types the cluster's sync "
     "key (BOWTIE_SYNC_PSK) at the hidden prompt. It is in a file under /etc/bowtie-server.d/ or in "
     "/etc/default/bowtie-server on any of the cluster's Controllers. These tools never show it."
+)
+NO_SYNC_KEY_HERE = (
+    "Controllers these tools deploy are started without a sync key, because a Controller that has one "
+    "serves the organization's whole database to anyone who presents it, and start-up data is readable "
+    "by anyone who can read the instance's settings. So '{cluster}' has none, and no Controller can be "
+    "added to it."
 )
 
 
@@ -403,6 +412,8 @@ def _plan_join(
         raise DeployError(f"A deployment named '{name}' already exists. Pick another name, or remove it first.")
     cluster_name = _the_cluster(cluster_name)
     if not state.get_secret(cluster_name, "sync_key"):
+        if state.load(cluster_name).get("cloud") != "existing":
+            raise DeployError(NO_SYNC_KEY_HERE.format(cluster=cluster_name))
         raise DeployError(
             f"These tools do not hold the sync key of '{cluster_name}', which a new Controller needs to "
             "join. " + SYNC_KEY_HOWTO.format(cluster=cluster_name)
@@ -423,11 +434,10 @@ def _plan_join(
     warnings = []
     if key_alone:
         warnings.append(
-            "This cluster lets any Controller that presents its sync key join without an admin's approval. "
-            "The key travels in the new instance's start-up data, which anyone who can read the instance's "
-            "settings in the cloud account can read, so they could add a Controller of their own. These tools "
-            "approve the new Controller themselves either way: consider switching \"Allow Controller Approval "
-            "with PSK Only\" off in the web console's configuration first."
+            "This cluster lets any Controller that presents its sync key join without an admin's approval "
+            "(\"Allow Controller Approval with PSK Only\" in the web console's configuration). These tools "
+            "still check the new Controller before it joins, but anyone else who holds the key could add a "
+            "Controller of their own. Consider switching that setting off; these tools do not change it."
         )
     if site:
         chosen = _find_site(listed_sites, site)
@@ -533,8 +543,13 @@ def _describe_join(dep: dict) -> dict:
     else:
         where = f"the existing site '{j['site']['name']}', alongside the Controllers already there"
     after = [
-        f"When the new Controller asks to join, it is approved into the cluster. It is recognised by its "
-        f"name ({dep['hostname']}), its address and its site; nothing else is approved.",
+        "The new Controller starts in its setup wizard. These tools read its one-time setup key from the "
+        "instance's console and take its name, its ids and its tunnel key from the wizard, before it is "
+        "given anything.",
+        "Once its name has a trusted certificate, it is given the cluster's sync key there, at its own "
+        f"address, and asks {j['through']} to join.",
+        "It is approved into the cluster only if the cluster's record of it carries the ids and the tunnel "
+        "key it reported itself; nothing else is approved. A request an admin has rejected stays rejected.",
         "Its tunnel port opens once it has joined.",
     ]
     if j["route_network"]:
@@ -556,9 +571,14 @@ def _describe_join(dep: dict) -> dict:
         "what_leaves_this_computer": [
             "These tools send nothing to Bowtie. Like every Controller, the new one makes Bowtie's normal "
             "licence check, and it follows the cluster's own telemetry setting.",
-            "The cluster's sync key is passed to the new instance in its start-up data. Anyone who can read "
-            "this instance's settings in the cloud account, and any program on the instance, can read it. "
-            "Whoever holds the key can ask to add a Controller to the cluster.",
+            "Its setup wizard checks its name the way the web console's join does: it sends Bowtie's setup "
+            f"service its hostname ({dep['hostname']}), its public address and a temporary organization "
+            "name, so Bowtie can confirm the name reaches it, and it asks a third-party service "
+            "(api.ipify.org) for its own public address.",
+            "The cluster's sync key goes only to the new Controller, over a connection to its own name at "
+            "its own address with a trusted certificate. It is never put in the instance's start-up data.",
+            "While it waits for approval the cluster shows a temporary site named after it, which the new "
+            "Controller removes once it has joined.",
             "Joining copies the organization's data to the new Controller. For a large organization this can "
             "take a while and adds load on the Controller it joins through.",
         ],
@@ -656,13 +676,11 @@ def _points_at(hostname: str, ip: str) -> str:
 def _launch(name: str, dep: dict, user_data: str | None = None, phase: str = "booting") -> None:
     if user_data is None and dep.get("joins"):
         j = dep["joins"]
-        key = state.get_secret(j["cluster"], "sync_key")
-        if not key:
+        if not state.get_secret(j["cluster"], "sync_key"):
             raise DeployError(
                 f"The sync key of '{j['cluster']}' is no longer stored here, so the new Controller was not "
                 "started. " + SYNC_KEY_HOWTO.format(cluster=j["cluster"])
             )
-        redact.remember(key)
         if j["site"]["new"] and not dep.get("site_made"):
             ctl = _cluster_controller(j["cluster"])
             try:
@@ -671,8 +689,9 @@ def _launch(name: str, dep: dict, user_data: str | None = None, phase: str = "bo
                 ctl.close()
             dep["site_made"] = True
             state.save(name, dep)
-        user_data = cloudinit.joining(dep["hostname"], j["through"], j["site"]["id"], key)
-        phase = "joining"
+        # Nothing about the cluster goes in start-up data. The new Controller
+        # waits in its setup wizard, and the key is handed over there.
+        user_data, phase = cloudinit.wizard(), "join_key"
     if user_data is None:
         # The hash is salted, so making it again would give a different
         # launch request, and a cloud that is asked twice for "the same"
@@ -681,13 +700,7 @@ def _launch(name: str, dep: dict, user_data: str | None = None, phase: str = "bo
         if not password_hash:
             password_hash = cloudinit.hash_password(state.get_secret(name, "admin_password"))
             state.set_secret(name, "admin_password_hash", password_hash)
-        # Made once and kept, like the hash, so a retried launch sends the same request.
-        sync_key = state.get_secret(name, "sync_key")
-        if not sync_key:
-            sync_key = cloudinit.new_sync_key()
-            state.set_secret(name, "sync_key", sync_key)
-        redact.remember(sync_key)
-        user_data = cloudinit.unattended(dep["hostname"], dep["admin_email"], password_hash, sync_key)
+        user_data = cloudinit.unattended(dep["hostname"], dep["admin_email"], password_hash)
     cloud, ctx = _connect(dep)
     dep["instance_id"] = cloud.launch(
         ctx, name, dep["image"], dep["network"], dep["firewall"], dep["address"],
@@ -799,6 +812,8 @@ def _advance(name: str, dep: dict) -> None:
     """Move forward one phase if the world is ready for it."""
     if dep["phase"].startswith("wizard_"):
         _advance_wizard(name, dep)
+    elif dep["phase"].startswith("join_"):
+        _advance_join_setup(name, dep)
     elif dep["phase"] == "awaiting_dns":
         # With a record we created ourselves the name is already live at the
         # authoritative servers, which is what certificate issuance checks.
@@ -836,24 +851,166 @@ def _answers(hostname: str, ip: str) -> bool:
         mine.close()
 
 
+def _identity(current: dict) -> dict:
+    """Who the new Controller says it is: its own device id, controller id
+    and tunnel key, read from its setup wizard before it has been given the
+    sync key or spoken to the cluster."""
+    device = current.get("device") or {}
+    public_key = str(device.get("public_key") or "")
+    try:
+        usable = len(base64.b64decode(public_key, validate=True)) == 32
+    except (binascii.Error, ValueError):
+        usable = False
+    if not usable:
+        raise DeployError("The new Controller did not report a usable tunnel key, so nothing was sent to it.")
+    return {
+        "device_id": validate.object_id(device.get("id"), "device id"),
+        "controller_id": validate.object_id(device.get("controller_id"), "controller id"),
+        "public_key": public_key,
+    }
+
+
+def _join_entry(current: dict, peer: str) -> dict:
+    """The wizard's record of its request to `peer`: {"type": "device", "value": ...} once answered."""
+    for url, entry in (current.get("join") or {}).items():
+        if url.rstrip("/") == peer.rstrip("/") and isinstance(entry, dict):
+            return entry
+    return {}
+
+
+def _advance_join_setup(name: str, dep: dict) -> None:
+    """The setup wizard of a Controller joining a cluster. Each step can be
+    repeated safely. The order matters: the new Controller's identity is
+    recorded before it is given anything, and the sync key goes only to its
+    final name, at its reserved address, with a publicly trusted certificate."""
+    phase, ip, j = dep["phase"], dep["address"]["ip"], dep["joins"]
+    if phase == "join_key":
+        cloud, ctx = _connect(dep)
+        key, pins = wizard.read_console(cloud.console_output(ctx, name, dep["instance_id"], **_ids(dep)))
+        if key and pins:
+            state.set_secret(name, "setup_key", key)
+            dep["wizard_pins"] = pins
+            dep["phase"] = "join_name"
+            state.save(name, dep)
+
+    elif phase == "join_name":
+        setup = _setup(name, dep)
+        current = setup.state()
+        seen = (current.get("hostname") or {}).get("public_ip")
+        if not seen or not current.get("network_options"):
+            return  # still finding its network
+        if seen != ip:
+            raise DeployError(
+                f"The new Controller sees itself at {seen}, not the reserved address {ip}. Nothing was sent "
+                "to it. Remove this deployment and add the Controller again."
+            )
+        mine = _identity(current)
+        if dep.get("identity") and dep["identity"] != mine:
+            raise DeployError(
+                "The new Controller now reports different ids from the ones it reported before, so nothing "
+                "more is sent to it. Remove this deployment and add the Controller again."
+            )
+        dep["identity"] = mine
+        state.save(name, dep)
+        label, domain = dep["hostname"].split(".", 1)
+        if not current["hostname"].get("ready_to_dns"):
+            if (current["hostname"].get("value"), current.get("domain")) != (label, domain):
+                current = setup.exchange(
+                    [{"type": "update-setup-configuration", "value": {"hostname": label, "domain": domain}}],
+                    lambda s: (s["hostname"].get("value"), s.get("domain")) == (label, domain),
+                )
+            if wizard.fqdn_of(current) != dep["hostname"]:
+                raise DeployError(f"The new Controller did not take the name {dep['hostname']}.")
+            setup.exchange([{"type": "finalize-dns"}], lambda s: s["hostname"].get("ready_to_dns"))
+        elif wizard.fqdn_of(current) != dep["hostname"]:
+            raise DeployError(
+                "The new Controller's setup had already settled on a name these tools did not ask for. "
+                "Remove this deployment and add the Controller again."
+            )
+        dep["phase"] = "join_dns"
+        state.save(name, dep)
+
+    elif phase == "join_dns":
+        setup = _setup(name, dep)
+        current = setup.state()
+        if current["hostname"].get("test_ok") and current.get("tls_ok") and setup.name_is_live(dep["hostname"]):
+            dep["phase"] = "join_ask"
+            state.save(name, dep)
+
+    elif phase == "join_ask":
+        fqdn = dep["hostname"]
+        if not _resolves_to(fqdn, ip):
+            raise DeployError(f"{fqdn} does not resolve to this deployment's address ({ip}), so the sync key was not sent.")
+        key = state.get_secret(j["cluster"], "sync_key")
+        if not key:
+            raise DeployError(
+                f"The sync key of '{j['cluster']}' is no longer stored here, so it was not sent. "
+                + SYNC_KEY_HOWTO.format(cluster=j["cluster"])
+            )
+        redact.remember(key)
+        setup = _setup(name, dep)
+        nic, address = wizard.first_interface(setup.state())
+        answered = setup.exchange_on_name(
+            fqdn,
+            [
+                {"type": "update-setup-configuration", "value": {
+                    "nic": [nic, address],
+                    "site_configuration": {"type": "existing", "value": j["site"]["id"]},
+                    # Names the temporary site the cluster shows while it waits.
+                    "first_site_name": cluster.setup_site_name(fqdn),
+                    "psk": key,
+                }},
+                {"type": "checkin", "value": j["through"].rstrip("/") + "/"},
+            ],
+            lambda s: _join_entry(s, j["through"]).get("type") in ("device", "invalid-psk", "unknown-error"),
+            seconds=40,
+        )
+        kind = _join_entry(answered, j["through"]).get("type")
+        if kind == "invalid-psk":
+            raise DeployError(
+                f"{j['through']} refused the sync key stored for '{j['cluster']}'. "
+                + SYNC_KEY_HOWTO.format(cluster=j["cluster"])
+            )
+        if kind == "unknown-error":
+            raise DeployError(
+                f"The new Controller could not reach {j['through']} to ask to join. It must reach it over "
+                "HTTPS with a certificate it trusts. deployment_status asks again."
+            )
+        if kind != "device":
+            return  # no answer yet; asked again next time
+        dep["phase"] = "joining"
+        state.save(name, dep)
+
+
 def _advance_join(name: str, dep: dict) -> None:
     """One step of joining a cluster. Each step can be repeated safely."""
     j, ip = dep["joins"], dep["address"]["ip"]
+    identity = dep["identity"]
     ctl = _cluster_controller(j["cluster"])
     try:
         if not dep.get("member"):
-            found = cluster.waiting(ctl, dep["hostname"], ip, j["site"]["id"])
+            found = cluster.candidate(ctl, identity, dep["hostname"])
             if not found:
-                return  # it has not asked to join yet
-            dep["member"] = {"controller_id": str(found["id"]), "device_id": str(found["device_id"])}
+                return  # its request has not reached the cluster yet
+            dep["member"] = {"controller_id": identity["controller_id"], "device_id": identity["device_id"]}
             state.save(name, dep)
+        member = dep["member"]
         if not dep.get("approved"):
-            dep["approved"] = cluster.approve(ctl, {"id": dep["member"]["controller_id"], "device_id": dep["member"]["device_id"]})
+            dep["approved"] = cluster.approve(ctl, identity)
             dep["approved_at"] = int(time.time())
             state.save(name, dep)
-        if not cluster.joined(ctl, dep["member"]["controller_id"], j["site"]["id"]):
+        in_place = cluster.joined(ctl, member["controller_id"], j["site"]["id"])
+        if not in_place and not dep.get("committed"):
+            # Approved. The wizard can finish the join once it has the organization from the cluster.
+            setup = _setup(name, dep)
+            if not setup.state().get("ready_to_join"):
+                return
+            setup.commit(dep["hostname"], "join")
+            state.set_secret(name, "setup_key", "")
+            dep["committed"] = True
+            state.save(name, dep)
             return
-        if not _answers(dep["hostname"], ip):
+        if not in_place or not _answers(dep["hostname"], ip):
             return
         done = {"cluster": f"joined {j['cluster']}, site '{j['site']['name']}'", "approval": dep["approved"]}
         if j["site"]["new"]:
@@ -947,15 +1104,23 @@ def _describe_status(dep: dict, problem: str | None = None) -> dict:
                 "their own terminal. A failed attempt cannot be retried on the same instance: remove "
                 "the deployment and deploy again."
             )
-    elif phase == "joining":
+    elif phase.startswith("join_") or phase == "joining":
         waited = int(time.time()) - dep.get("launched_at", int(time.time()))
         out["address"] = dep["address"]["ip"]
         out["minutes_since_launch"] = round(waited / 60, 1)
-        out["doing"] = (
-            "Approved; waiting for it to finish joining and answer on its own name."
-            if dep.get("approved")
-            else "Waiting for the new Controller to start and ask the cluster to join."
-        )
+        if dep.get("committed"):
+            doing = "Joining: copying the organization's data, then restarting as a member of the cluster."
+        elif dep.get("approved"):
+            doing = "Approved; the new Controller is fetching the organization before it joins."
+        else:
+            doing = {
+                "join_key": "Waiting for the new Controller to print its one-time setup key on its console.",
+                "join_name": "Recording who the new Controller says it is, and giving it its name.",
+                "join_dns": "Waiting for the new Controller's name to be confirmed and its certificate issued.",
+                "join_ask": "Giving the new Controller the cluster's sync key and asking the cluster to let it join.",
+                "joining": "Waiting for the new Controller's request to reach the cluster.",
+            }[phase]
+        out["doing"] = doing
         out["next"] = "This usually takes a few minutes. Call deployment_status again with wait_seconds=45."
         if waited > 20 * 60:
             out["hint"] = (
@@ -1129,29 +1294,48 @@ def _leave_cluster(name: str, dep: dict, removed: list[str]) -> str | None:
         )
     try:
         member = dep.get("member")
-        if not member and dep.get("address"):
-            # It may have asked to join after these tools last looked.
-            found = cluster.waiting(ctl, dep["hostname"], dep["address"]["ip"], j["site"]["id"])
-            member = {"controller_id": str(found["id"]), "device_id": str(found["device_id"])} if found else None
+        if not member and dep.get("identity"):
+            # It may have asked to join after these tools last looked. Only
+            # a record carrying the ids it reported about itself is touched.
+            found = cluster.candidate(ctl, dep["identity"], dep["hostname"])
+            if found:
+                member = {"controller_id": dep["identity"]["controller_id"], "device_id": dep["identity"]["device_id"]}
         if member:
             removed += cluster.remove(ctl, member["controller_id"], member["device_id"])
-        if j["site"].get("new") and dep.get("site_range"):
-            site_id = validate.object_id(j["site"]["id"], "site id")
-            range_id = validate.object_id(dep["site_range"], "range id")
-            try:
-                ctl.delete(f"/site/{site_id}/range/{range_id}")
-                removed.append(f"the route to {dep['network']['cidr']} through site '{j['site']['name']}'")
-            except ControllerError as exc:
-                if exc.status != 404:
-                    raise
-        if (j["site"].get("new") and dep.get("site_made")
-                and not any(str(c.get("site_id")) == str(j["site"]["id"]) for c in cluster.controllers(ctl))):
-            try:
-                ctl.delete(f"/site/{validate.object_id(j['site']['id'], 'site id')}")
-                removed.append(f"site '{j['site']['name']}', which no longer has a Controller")
-            except ControllerError as exc:
-                if exc.status != 404:
-                    raise
+
+        def in_use(site_id: str) -> bool:
+            return any(str(c.get("site_id")) == str(site_id) for c in cluster.controllers(ctl))
+
+        # A site's route and the site itself stay while any other Controller is in it.
+        if j["site"].get("new") and not in_use(j["site"]["id"]):
+            if dep.get("site_range"):
+                site_id = validate.object_id(j["site"]["id"], "site id")
+                range_id = validate.object_id(dep["site_range"], "range id")
+                try:
+                    ctl.delete(f"/site/{site_id}/range/{range_id}")
+                    removed.append(f"the route to {dep['network']['cidr']} through site '{j['site']['name']}'")
+                except ControllerError as exc:
+                    if exc.status != 404:
+                        raise
+            if dep.get("site_made"):
+                try:
+                    ctl.delete(f"/site/{validate.object_id(j['site']['id'], 'site id')}")
+                    removed.append(f"site '{j['site']['name']}', which no longer has a Controller")
+                except ControllerError as exc:
+                    if exc.status != 404:
+                        raise
+        # A new Controller that never finished joining leaves the temporary
+        # site its setup made. Nothing ties that site to it but its name, so
+        # it is pointed out, not removed.
+        temporary = cluster.setup_site_name(dep["hostname"])
+        left = [s for s in cluster.sites(ctl) if s.get("name") == temporary and not in_use(s.get("id"))]
+        if left:
+            dep["left_cluster"] = True
+            state.save(name, dep)
+            return (
+                f"an empty site named '{temporary}' in cluster '{j['cluster']}', which the new Controller's "
+                "setup made while it waited to join. Remove it on the Sites page of the web console."
+            )
     except (ControllerError, ClusterError, validate.Invalid) as exc:
         return (
             f"its records in cluster '{j['cluster']}' ({redact.text(display(exc, 200))}). Remove the Controller "

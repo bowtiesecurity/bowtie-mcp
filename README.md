@@ -164,9 +164,9 @@ An existing DNS record is never replaced. If the hostname already has an A recor
 
 ## Adding a Controller to a deployment
 
-`plan_controller` plans one more Controller for a deployment that already runs: a second one beside the first in the same site, or one in another region as a new site. It works for a deployment these tools made and for one you attached with `bowtie-mcp connect`, such as a production cluster set up by hand.
+`plan_controller` plans one more Controller for a cluster that already runs: a second one beside the first in the same site, or one in another region as a new site. It is for a cluster you attached with `bowtie-mcp connect`, such as a production cluster set up by hand.
 
-The new Controller has to prove itself to the others with the cluster's sync key (`BOWTIE_SYNC_PSK`). No API returns that key. A deployment these tools make gets one at first boot. For any other cluster, type it once in your own terminal:
+The new Controller has to prove itself to the others with the cluster's sync key (`BOWTIE_SYNC_PSK`). No API returns that key. Type it once in your own terminal:
 
 ```bash
 uvx bowtie-mcp sync-key prod
@@ -174,15 +174,18 @@ uvx bowtie-mcp sync-key prod
 
 It is checked with the cluster before it is stored, and it is never shown to the AI agent. Then ask in your own words, for example "add a Controller to prod in AWS eu-central-1 at bowtie-eu.example.com".
 
-The plan reads the cluster first. The new Controller runs the release the cluster runs, joins through one of its Controllers, and gets its own hostname, address and firewall rule in your cloud account. When it asks to join it is approved, recognised by its name, address and site, and no other Controller is changed. For a new site, the new Controller's cloud network can be made routable through it. Removing it with `destroy_deployment` takes out its machine, then its records in the cluster, and nothing else.
+The plan reads the cluster first. The new Controller runs the release the cluster runs, joins through one of its Controllers, and gets its own hostname, address and firewall rule in your cloud account. It starts in its setup wizard, the way the web console's join does, with nothing of the cluster's in its start-up data. These tools read its one-time setup key from the instance's console and record the ids and tunnel key it reports. Once its name has a trusted certificate, they give it the sync key there, at its own address. It is approved only if the cluster's record of it carries those same ids and key, before and after approval; a request an admin rejected stays rejected. No other Controller is changed. For a new site, the new Controller's cloud network can be made routable through it. Removing it with `destroy_deployment` takes out its machine, then the cluster's records that carry its ids, and nothing else. A site's route stays while another Controller is in that site.
 
-The sync key reaches the new instance in its start-up data. Anyone who can read the instance's settings in the cloud account can read it there. Controllers these tools deploy therefore make any Controller that asks to join wait for an admin's approval; out of the box, the key alone is enough. If your cluster still lets Controllers in on the key alone, the plan says so.
+During setup the new Controller checks its name with Bowtie's setup service, which sees its hostname and public address, and asks api.ipify.org for its address, as any Controller joined from the web console does. While it waits, the cluster shows a temporary site named "Joining: <hostname>", which the new Controller removes once it has joined.
+
+Deployments these tools make are started without a sync key, so nothing can be added to them. A Controller that holds a sync key serves the organization's whole database to anyone who presents it, and start-up data can be read by anyone who can read the instance's settings.
 
 ## What Bowtie receives
 
 - From this server: nothing. The controller image is looked up in your own cloud account. The client installer is an anonymous download. It is installed only if it matches its published SHA-256 and carries Bowtie's own signature (Apple Developer ID, Windows code signing, or Bowtie's Linux release key).
 - From a controller it deploys: what every Bowtie controller sends by default. The licence check from first boot (organization name, domain, controller address), and usage telemetry: organization and controller details, version and uptime, counts of devices by operating system, users, groups, rules and sites, and network and database health figures. No traffic content. Ask for telemetry off and it is switched off right after boot; one report may go out first.
 - With the bowtie.direct option: also the items listed above.
+- From a Controller added to a cluster: its hostname and public address, to Bowtie's setup service while it checks its name, and a request to api.ipify.org for its address.
 
 Your AI provider sees what the tools return.
 

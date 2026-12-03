@@ -1,15 +1,19 @@
 """Finish a controller's first-run setup wizard without a browser.
 
-Only the bowtie.direct naming option needs this: that name is handed out by
-the wizard and nowhere else. The one-time setup key and the temporary
-certificate's fingerprints are read from the instance's serial console.
+Two paths use this. The bowtie.direct naming option, because that name is
+handed out by the wizard and nowhere else. And a Controller joining a
+cluster, because the wizard is how a new Controller gets the cluster's sync
+key without the key ever being written into the instance's start-up data.
+The one-time setup key and the temporary certificate's fingerprints are read
+from the instance's serial console, which only the cloud account can read.
 
 Until the controller has its name, it can only be reached on its bare
 address. Every request there goes over TLS pinned to the certificate the
 instance printed on its own console. If the controller does not offer that
 certificate, setup stops: the setup key is never sent over an unencrypted or
-unverified connection. The admin password is sent only once the controller
-serves a publicly trusted certificate on its final name.
+unverified connection. The admin password and the sync key are sent only
+once the controller serves a publicly trusted certificate on its final
+name, at the address reserved for it.
 """
 
 from __future__ import annotations
@@ -205,10 +209,11 @@ class Setup:
             messages, done, seconds, want_reply,
         )
 
-    def commit(self, fqdn: str) -> None:
+    def commit(self, fqdn: str, kind: str = "initialize") -> None:
+        """Finish setup: "initialize" a new deployment, or "join" a cluster."""
         resp = self._on_name(
             fqdn, "POST", "/-net/setup/commit_and_continue", 15,
-            content=json.dumps("initialize"),
+            content=json.dumps(kind),
             headers={"Content-Type": "application/json", "Cookie": self.cookie},
         )
         answer = resp.json() if resp.content else {}
@@ -240,6 +245,9 @@ def _exchange(open_socket, messages: list[dict], done, seconds: float, want_repl
                 latest = message.get("value") or {}
             elif kind in ("invalid-payload", "network-invalid", "interface-invalid", "name-invalid"):
                 raise WizardError(f"The controller rejected a setup value ({kind}): {message.get('value', '')}")
+            elif kind in ("psk-required", "host-setup-required"):
+                # Asked to join before it had taken the key, or before its name was confirmed.
+                raise WizardError(f"The controller was not ready to ask to join ({kind}).")
             elif kind:
                 replies.add(kind)
             if latest and done(latest) and (want_reply is None or want_reply in replies):

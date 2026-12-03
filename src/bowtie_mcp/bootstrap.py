@@ -292,12 +292,12 @@ def require_controller_approval(ctl: Controller) -> str:
     """Make a Controller that asks to join wait for an admin's approval.
 
     The image lets in any Controller that presents the cluster's sync key.
-    These tools put that key in the instance's start-up data, which anyone
-    who can read the instance's settings in the cloud account can read, so
-    holding the key alone must not be enough."""
-    config = ctl.get("/organization/config") or {}
-    if not config:
-        return "skipped: the controller did not return its configuration"
+    These tools start Controllers without one, but a key set later must not
+    be enough on its own. A configuration that cannot be read is an error,
+    so the deployment is not reported ready without this setting."""
+    config = ctl.get("/organization/config")
+    if not isinstance(config, dict) or not config:
+        raise ControllerError("The controller did not return its configuration, so the approval setting was not checked.")
     if config.get(APPROVAL_FIELD) is False:
         return "already required"
     # The endpoint replaces the whole configuration, so all of it goes back.
