@@ -6,28 +6,33 @@ Controller and client release: 26.11.003. Dates: 2026-12-01 and 2026-12-02.
 
 ## 0.2.1: what changed and what has been run
 
-0.2.1 is a hardening release after three rounds of security review of 0.2.0.
+0.2.1 is a hardening release after four rounds of security review of 0.2.0.
 It changes how the client is installed, how this computer is recognised, how
 plans and changes are bound to what was shown, how cloud resources and DNS
 records are found and removed, and how a new Controller is reached while it
 is set up.
 
-Run against real things on 2026-12-02 with the code as released (a lab AWS
-account and a Google Cloud project of our own, Controller and client release
-26.11.003):
+Run against real things on 2026-12-02 (a lab AWS account and a Google Cloud
+project of our own, Controller and client release 26.11.003). Rows marked
+"one revision earlier" ran before the last two changes, the install lock and
+the rule for when an address is given up, which did not touch what they
+test:
 
 | Path | Result |
 |---|---|
 | Deploy on AWS, own domain | Plan, apply with the plan id, ready in about 3 minutes. The Controller confirmed its access rules were in force before the tunnel port was opened. |
-| Linux client (Ubuntu 24.04, headless) | Installed in 18 seconds. The computer recognised itself as the Controller's waiting device, with Linux confirming that the Bowtie service, running as root, held the connection the answer came on. Approved after the same checks at apply; the tunnel came up. |
-| Something else answering on the client's port (Linux) | With the client stopped and an ordinary user's program answering in its place, nothing was believed and nothing was prepared for approval. |
-| A client that is already set up (Linux) | A file in the form the client's own window writes, naming another Controller, was refused by the administrator step itself; the folder cannot be read without administrator rights there. A reinstall beside a settings file that names no Controller went ahead and stayed connected. |
-| Remove the deployment | The record's lifetime was first raised by hand to 240 seconds. The record went, Route 53 reported it gone from all its name servers about 30 seconds later, and the tool kept everything else and said when to come back. Called again, it released the address 243 seconds after that report. Nothing remained in the account. |
-| Deploy on Google Cloud, hostname in a Cloud DNS zone | Plan and apply into a named project; ready 1 minute 46 seconds after apply. The A record was created in the Cloud DNS zone. The firewall rule applied to the new instance only, held TCP 80 and 443 until the Controller confirmed its rules, then gained UDP 443. |
-| Remove it (Google Cloud) | The first call removed the record through Cloud DNS, read the change's status, and asked to be called again in about three minutes. The second released the address after that and removed the rest. Nothing of it remained in the project. |
-| Windows 11, checks only | Run in a temporary folder with the installed client left alone. The administrator step parses. Windows reports the Bowtie service as holding a connection to the real client's port, and not a listener of our own. The configuration rule gave the expected answer in 40 of 40 cases, the same cases the other two implementations are tested with. The configuration is put back when the installer fails or cannot be started. |
-| macOS 26, checks only | macOS reports the Bowtie service as holding a connection to a real client's port, and not a listener of the user's own. The configuration rule finds the file a client set up through its own window keeps. |
-| The release's lock file | Built as the workflow builds it: installs by hash into an empty environment and starts the server. A wheel with any other hash is refused. |
+| Linux client (Ubuntu 24.04, headless) | Installed through the install lock in about 20 seconds. The computer recognised itself as the Controller's waiting device, with Linux confirming that the Bowtie service, running as root, held the connection the answer came on. Approved after the same checks at apply; the tunnel came up. |
+| Two installs at once (Linux) | Started four seconds apart. The first installed. The second was refused while the first was running and changed nothing. A third, afterwards, went through. |
+| Remove the deployment (AWS) | One call, 94 seconds: the record went, Route 53 reported it gone from all its name servers, the record's 60 second lifetime passed, and the address was released with the rest. Nothing remained in the account. |
+| Deploy on Google Cloud, hostname in a Cloud DNS zone | Plan and apply into a named project; ready within two minutes of apply. The A record was created in the Cloud DNS zone. The firewall rule applied to the new instance only, held TCP 80 and 443 until the Controller confirmed its rules, then gained UDP 443. |
+| Remove it (Google Cloud) | The first call removed the record through Cloud DNS, then the instance and the firewall rule, and kept the address reserved, saying why. Called again, it changed nothing. Called with `accept_dangling_dns=true`, it released the address. Nothing of it remained in the project. |
+| Windows 11, the install lock | Run with the installed client left alone. The administrator step parses. A second holder of the lock is refused; the lock is free again when the first finishes, and when the first is killed. |
+| Something else answering on the client's port (Linux; one revision earlier) | With the client stopped and an ordinary user's program answering in its place, nothing was believed and nothing was prepared for approval. |
+| A client that is already set up (Linux; one revision earlier) | A file in the form the client's own window writes, naming another Controller, was refused by the administrator step itself; the folder cannot be read without administrator rights there. A reinstall beside a settings file that names no Controller went ahead and stayed connected. |
+| A record with a long lifetime (AWS; one revision earlier) | The record's lifetime was raised by hand to 240 seconds. The record went, Route 53 reported it gone about 30 seconds later, and the address was released 243 seconds after that report, on a second call. At that revision the Controller was kept until then; it is now removed at once and only the address waits. |
+| Windows 11, checks only (one revision earlier) | Run in a temporary folder with the installed client left alone. Windows reports the Bowtie service as holding a connection to the real client's port, and not a listener of our own. The configuration rule gave the expected answer in 40 of 40 cases, the same cases the other two implementations are tested with. The configuration is put back when the installer fails or cannot be started. |
+| macOS 26, checks only (one revision earlier) | macOS reports the Bowtie service as holding a connection to a real client's port, and not a listener of the user's own. The configuration rule finds the file a client set up through its own window keeps. |
+| The release's lock file (one revision earlier) | Built as the workflow builds it: installs by hash into an empty environment and starts the server. A wheel with any other hash is refused. |
 
 Run the same day on the code before the last round of review changes:
 
@@ -49,7 +54,8 @@ Found by running it, and fixed:
 
 Not run against anything real in 0.2.1:
 
-- A client connected to a Controller on Google Cloud, and a bowtie.direct name there. Cloud DNS reports a change as sent to its name servers, not as served by them, so two more minutes are allowed there before a record's lifetime starts to count; that is why removal there takes two calls.
+- A client connected to a Controller on Google Cloud, and a bowtie.direct name there.
+- The install lock on macOS under a real install. It runs there in the tests, with the system's own `lockf`.
 - A client install on Windows with the administrator step as released, and recognition and approval there. The laptop was in use by another test, so only the checks above were run.
 - A full client install on macOS. The checks ran there; the install itself and the password prompt did not.
 - An RPM install, as opposed to its checks.
@@ -104,4 +110,4 @@ The deploy, client and rule-change modules were tested under another package nam
 
 ## Automated
 
-478 tests, passing on Python 3.11, 3.12 and 3.13 against the built wheel, and with outside network access blocked. They use `pytest-httpx`, a stand-in controller whose answers were corrected to match a live one, local TLS servers, and a real listener on a loopback port. `tests/test_hardening.py` has a test for each property the security reviews found broken. The administrator step's configuration rule is run through `/bin/sh` on the same cases as the rule in Python.
+485 tests, passing on Python 3.11, 3.12 and 3.13 against the built wheel, and with outside network access blocked. They use `pytest-httpx`, a stand-in controller whose answers were corrected to match a live one, local TLS servers, and a real listener on a loopback port. `tests/test_hardening.py` has a test for each property the security reviews found broken. The administrator step's configuration rule is run through `/bin/sh` on the same cases as the rule in Python.
