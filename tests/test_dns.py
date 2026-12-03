@@ -174,5 +174,5 @@ def test_cloud_dns_is_asked_about_the_change_by_its_reference(monkeypatch):
     assert gcp.change_done(Project(status=["pending"]), "zone-1", "17", wait_seconds=0) is False
     with pytest.raises(gcp.GcpError, match="not in the form"):
         gcp.change_done(Project(), "zone-1", "17/../../x")
-    # "done" there means sent, not served everywhere, so more time is allowed before the address can go
-    assert gcp.SETTLE_SECONDS >= 60 and aws.SETTLE_SECONDS == 0
+    # "done" there means sent, not served everywhere: only Route 53 says when a removal is complete
+    assert gcp.CONFIRMS_REMOVAL is False and aws.CONFIRMS_REMOVAL is True

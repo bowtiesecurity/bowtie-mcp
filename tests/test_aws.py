@@ -59,3 +59,57 @@ def test_a_rule_that_cannot_be_added_stops_the_deployment():
         ClientError({"Error": {"Code": "UnauthorizedOperation", "Message": "no"}}, "Authorize"))
     with pytest.raises(ClientError):
         aws.ensure_firewall(Session(ec2), "acme", {"vpc_id": "vpc-1"}, DEP_ID)
+
+
+# -- removing everything but the address ---------------------------------------------------
+
+
+class Teardown:
+    """What a deployment left in the account: an address attached to an interface, and a security group."""
+
+    def __init__(self):
+        tags = [{"Key": aws.ID_TAG, "Value": DEP_ID}]
+        self.addresses = [{"AllocationId": "eipalloc-1", "PublicIp": "203.0.113.10", "AssociationId": "eipassoc-1", "Tags": tags}]
+        self.interfaces = [{"NetworkInterfaceId": "eni-1", "TagSet": tags}]
+        self.groups = [{"GroupId": "sg-1", "Tags": tags}]
+        self.did = []
+
+    def describe_addresses(self, Filters):
+        return {"Addresses": self.addresses}
+
+    def describe_instances(self, Filters):
+        return {"Reservations": []}
+
+    def disassociate_address(self, AssociationId):
+        self.did.append(("detach", AssociationId))
+        self.addresses[0].pop("AssociationId")
+
+    def release_address(self, AllocationId):
+        self.did.append(("release", AllocationId))
+        self.addresses.clear()
+
+    def describe_network_interfaces(self, Filters):
+        return {"NetworkInterfaces": self.interfaces}
+
+    def delete_network_interface(self, NetworkInterfaceId):
+        self.did.append(("interface", NetworkInterfaceId))
+        self.interfaces.clear()
+
+    def describe_security_groups(self, Filters):
+        return {"SecurityGroups": self.groups}
+
+    def delete_security_group(self, GroupId):
+        self.did.append(("group", GroupId))
+        self.groups.clear()
+
+
+def test_everything_but_the_address_can_be_removed_and_the_address_released_later():
+    ec2 = Teardown()
+    waited = []
+    removed = aws.destroy(Session(ec2), "acme", DEP_ID, keep_address=True, before_release=lambda: waited.append(True))
+    assert removed == ["security group sg-1"]
+    assert ("release", "eipalloc-1") not in ec2.did and ec2.addresses  # still reserved to this account
+    assert ec2.did == [("detach", "eipassoc-1"), ("interface", "eni-1"), ("group", "sg-1")] and waited == []
+    # later, when the name can no longer lead to it
+    removed = aws.destroy(Session(ec2), "acme", DEP_ID, before_release=lambda: waited.append(True))
+    assert removed == ["address 203.0.113.10"] and ec2.did[-1] == ("release", "eipalloc-1") and waited == [True]

@@ -126,7 +126,7 @@ These prompts come from your MCP client. The server cannot see whether a person 
 |---|---|
 | `check_prerequisites`, `plan_deployment` | Read-only. The plan lists what would be created and what it costs. |
 | `apply_deployment`, `deployment_status` | Create the planned resources and follow the boot. |
-| `destroy_deployment` | Delete them. Needs the name repeated. Stops if a DNS record it did not create still points at the address. |
+| `destroy_deployment` | Delete them. Needs the name repeated. Stops if a DNS record it did not create still points at the address, and keeps the address reserved until the name can no longer lead to it. |
 | `install_client`, `enroll_this_device` | Install the client on this computer (the OS asks for admin rights) and prepare its approval. |
 | `list_deployments` | Controllers this computer knows about. |
 
@@ -185,11 +185,12 @@ This listens on `127.0.0.1:8080` and serves Streamable HTTP at `http://127.0.0.1
 - A dry run of a rule change is worked out here, not by the controller.
 - Approval prompts are your MCP client's. The server binds each apply to exactly what was shown, but it cannot tell whether a person or the model answered.
 - A deployment made with version 0.2.0 gets no cloud changes from this version: it could not prove which resources were its own. `destroy_deployment` lists what its record points to for you to remove in the cloud console.
-- Removing a deployment waits for DNS. The record goes first, the DNS provider confirms it is gone from its name servers, and the address is kept for the record's lifetime after that. On AWS, with the lifetime these tools set, that is a minute or two inside the call. On Google Cloud, which does not say when its name servers have a change, `destroy_deployment` removes the record, asks to be called again in about three minutes, and finishes then. The same happens on either cloud if someone raised the record's lifetime.
+- Removing a deployment gives up its address only once it is established that the name no longer leads to it. The DNS record goes first. On AWS, Route 53 says when the record is gone from all its name servers, and the address is released once the record's lifetime has passed after that: a minute or two inside the call, or a later call if someone raised the lifetime. Where that cannot be established, everything else is removed and the address stays reserved until you call `destroy_deployment` again with `accept_dangling_dns=true`. That is the case on Google Cloud, which does not say when its name servers have a change, for a record you keep somewhere else, and for a record someone else removed.
 - Right after `install_client`, the client can take a minute to register. `enroll_this_device` says so and can be called again.
 - No Azure. Linux client packages are x86_64 only.
 - A computer's client belongs to one organization. If its configuration folder already names a controller in any file other than the one these tools write, `install_client` changes nothing and says so. That covers a client set up for another controller, by hand, or through its own window.
 - If the client on this computer is not waiting for approval on the Controller, `enroll_this_device` approves nothing and asks you to approve the device in the Controller's web console. The same happens when something answers on the client's local status port and the operating system does not show it to be the Bowtie service.
+- One client install runs at a time on a computer. A second one started meanwhile changes nothing and says so.
 - On Windows, state is kept only inside your own user folder.
 - The tool list is long (69). Clients that load every tool up front may need some switched off.
 

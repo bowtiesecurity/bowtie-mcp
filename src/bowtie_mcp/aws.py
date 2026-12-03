@@ -144,12 +144,9 @@ def estimate(instance_type: str) -> str:
 
 # How long resolvers may keep answering with a record after it is removed.
 RECORD_TTL = 60
-# Once Route 53 reports a change on all its servers there is nothing more to
-# allow for. A removal these tools did not make themselves cannot be asked
-# about, so the time Route 53 gives for a change to reach its servers is
-# allowed, twice over.
-SETTLE_SECONDS = 0
-UNCONFIRMED_SECONDS = 120
+# Route 53 says when a change has reached all of its name servers (see
+# change_done), so a removal made here can be known to be complete.
+CONFIRMS_REMOVAL = True
 
 
 def _id(dep_id: str | None) -> str:
@@ -485,10 +482,13 @@ def leftovers(sess: boto3.Session, dep: dict) -> list[str]:
 
 
 def destroy(
-    sess: boto3.Session, name: str, dep_id: str | None = None, zone: str | None = None, before_release=None
+    sess: boto3.Session, name: str, dep_id: str | None = None, zone: str | None = None, before_release=None,
+    keep_address: bool = False,
 ) -> list[str]:
     """Remove what this deployment created: the resources carrying its own
-    id. `before_release` is called just before the address is given up."""
+    id. `before_release` is called just before the address is given up. With
+    `keep_address` everything else goes and the address stays reserved to
+    this account, attached to nothing."""
     ec2 = sess.client("ec2")
     removed: list[str] = []
     addresses = ec2.describe_addresses(Filters=[_tag_filter(name, dep_id)])["Addresses"]
@@ -504,10 +504,12 @@ def destroy(
     for address in addresses:
         if not _ours(address, name, dep_id):
             continue
-        if before_release:
+        if before_release and not keep_address:
             before_release()
         if address.get("AssociationId"):
             ec2.disassociate_address(AssociationId=address["AssociationId"])
+        if keep_address:
+            continue
         ec2.release_address(AllocationId=address["AllocationId"])
         removed.append(f"address {address['PublicIp']}")
 

@@ -205,11 +205,9 @@ _NAME = re.compile(r"[a-z]([-a-z0-9]{0,61}[a-z0-9])?")
 # How long resolvers may keep answering with a record after it is removed.
 RECORD_TTL = 60
 # Cloud DNS reports a change done when it has been sent to its name servers,
-# and says they may not have it yet. This much longer is allowed before the
-# record's own lifetime starts to count. A removal these tools did not make
-# themselves cannot be asked about at all, and is allowed the same.
-SETTLE_SECONDS = 120
-UNCONFIRMED_SECONDS = 120
+# and says they may not have it yet. It offers nothing that says when they
+# do, so a removal made here is never known to be complete.
+CONFIRMS_REMOVAL = False
 
 
 def _id(dep_id: str | None) -> str:
@@ -352,8 +350,8 @@ def delete_record(gcp: Gcp, zone_id: str, hostname: str, ip: str) -> dict | None
 
 def change_done(gcp: Gcp, zone_id: str, change_id: str, wait_seconds: float = 90) -> bool:
     """True once Cloud DNS reports the change done. That means it has been
-    sent to the name servers, not that each of them has it yet, which is what
-    SETTLE_SECONDS is for."""
+    sent to the name servers, not that each of them has it yet (see
+    CONFIRMS_REMOVAL)."""
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", change_id):
         raise GcpError("The reference for the DNS change is not in the form Cloud DNS gives.")
     deadline = time.monotonic() + wait_seconds
@@ -464,10 +462,13 @@ def leftovers(gcp: Gcp, dep: dict) -> list[str]:
 
 
 def destroy(
-    gcp: Gcp, name: str, dep_id: str | None = None, zone: str | None = None, before_release=None
+    gcp: Gcp, name: str, dep_id: str | None = None, zone: str | None = None, before_release=None,
+    keep_address: bool = False,
 ) -> list[str]:
     """Remove what this deployment created, after checking each resource is
-    its own. `before_release` is called just before the address is given up."""
+    its own. `before_release` is called just before the address is given up.
+    With `keep_address` everything else goes and the address stays reserved
+    to this project."""
     removed: list[str] = []
     resource = _resource(name, dep_id)
     address_url = f"{gcp.base}/regions/{gcp.region}/addresses/{resource}"
@@ -480,7 +481,7 @@ def destroy(
         gcp.wait(gcp.call("DELETE", instance["selfLink"]))
         removed.append(f"instance {instance['name']}")
 
-    if address:
+    if address and not keep_address:
         if before_release:
             before_release()
         for attempt in range(12):

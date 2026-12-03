@@ -16,13 +16,13 @@ class FakeCloud:
     DISK_GB = 50
     DNS_SERVICE = "Route 53"
     RECORD_TTL = 0
-    SETTLE_SECONDS = 0
-    UNCONFIRMED_SECONDS = 0
+    CONFIRMS_REMOVAL = True  # like Route 53: it says when a removal has reached all its name servers
 
     def __init__(self, zone=None):
         self.ttl = 0             # the lifetime the record has in the zone
         self.confirmed = True    # whether the provider says a removal has reached all its servers
         self.other: set = set()  # names held in a layout these tools do not interpret
+        self.instance_gone = False
         self.zone = zone
         self.did: list = []
         self.ids: set = set()
@@ -111,11 +111,16 @@ class FakeCloud:
     def console_output(self, sess, name, instance_id, dep_id=None, zone=None):
         return self.console
 
-    def destroy(self, sess, name, dep_id=None, zone=None, before_release=None):
+    def destroy(self, sess, name, dep_id=None, zone=None, before_release=None, keep_address=False):
+        gone = [] if self.instance_gone else ["instance i-1"]
+        self.instance_gone = True
+        if keep_address:
+            self.did.append(("all-but-address", dep_id))
+            return gone
         if before_release:
             before_release()
-        self.did.append(("destroy", dep_id))
-        return ["instance i-1", "address 203.0.113.10"]
+        self.did.append(("destroy", dep_id))  # the address is given up here
+        return [*gone, "address 203.0.113.10"]
 
 
 @pytest.fixture
@@ -594,7 +599,12 @@ def test_a_dns_check_that_fails_blocks_removal_instead_of_passing(cloud, monkeyp
 
 
 def _destroyed(cloud):
+    """The times the address was given up."""
     return [d for d in cloud.did if d[0] == "destroy"]
+
+
+def _held(result):
+    return "kept reserved" in result.get("still_there", "") and "blocked" in result
 
 
 def test_the_address_is_kept_for_the_lifetime_the_removed_record_actually_had(cloud, monkeypatch):
@@ -607,21 +617,24 @@ def test_the_address_is_kept_for_the_lifetime_the_removed_record_actually_had(cl
     assert len(waited) == 1 and 85 < waited[0] <= 90
 
 
-def test_nothing_is_given_up_until_the_provider_confirms_the_record_is_gone_everywhere(cloud, monkeypatch):
+def test_the_address_is_not_given_up_until_the_provider_confirms_the_record_is_gone_everywhere(cloud, monkeypatch):
     _plan()
     _apply()
     cloud.confirmed = False  # the zone lists it as gone; not every name server has caught up
     waited = []
     monkeypatch.setattr(deploy.time, "sleep", waited.append)
     result = deploy.destroy("acme", "acme")
-    assert "has not yet confirmed" in result["blocked"] and result["removed"] == ["DNS record bowtie.example.com"]
-    assert not _destroyed(cloud) and state.load("acme")["dns"]["change_id"] == "/change/C1"
-    assert "removed_at" not in state.load("acme")["dns"] or state.load("acme")["dns"]["removed_at"] is None
-    # asked again later: the same change is followed, nothing is removed twice
+    assert _held(result) and "has not yet confirmed" in result["blocked"]
+    assert result["removed"] == ["DNS record bowtie.example.com", "instance i-1"]  # everything but the address
+    record = state.load("acme")
+    assert not _destroyed(cloud) and record["phase"] == "address_held" and record["dns"]["change_id"] == "/change/C1"
+    assert not record["dns"].get("removed_at")
+    assert "kept reserved" in deploy.status("acme")["next"]
+    # asked again later: the same change is followed, nothing is removed twice, and no agreement is needed
     cloud.confirmed = True
     result = deploy.destroy("acme", "acme")
-    assert "instance i-1" in result["removed"] and not state.exists("acme")
-    assert [d[0] for d in cloud.did if isinstance(d, tuple)][-4:] == ["unrecord", "asked", "asked", "destroy"]
+    assert result["removed"][0] == "address 203.0.113.10" and not state.exists("acme")
+    assert [d[0] for d in cloud.did if isinstance(d, tuple)][-5:] == ["unrecord", "asked", "all-but-address", "asked", "destroy"]
 
 
 def test_the_wait_for_resolvers_starts_when_the_provider_confirms_not_when_removal_was_asked(cloud, monkeypatch):
@@ -632,24 +645,34 @@ def test_the_wait_for_resolvers_starts_when_the_provider_confirms_not_when_remov
     monkeypatch.setattr(deploy.time, "time", lambda: now[0])
     waited = []
     monkeypatch.setattr(deploy.time, "sleep", waited.append)
-    assert "blocked" in deploy.destroy("acme", "acme")
+    assert _held(deploy.destroy("acme", "acme"))
     now[0] += 600  # ten minutes pass before the provider confirms
     cloud.confirmed = True
     deploy.destroy("acme", "acme")
     assert waited == [60.0]
 
 
-def test_a_provider_that_only_says_the_change_was_sent_is_given_time_to_settle(cloud, monkeypatch):
+def test_a_provider_that_cannot_confirm_a_removal_keeps_the_address_until_the_person_says(cloud, monkeypatch):
     _plan()
     _apply()
-    cloud.ttl, cloud.SETTLE_SECONDS = 20, 120
+    cloud.CONFIRMS_REMOVAL, cloud.ttl = False, 60  # like Cloud DNS: "done" means sent, not served
     waited = []
     monkeypatch.setattr(deploy.time, "sleep", waited.append)
-    deploy.destroy("acme", "acme")
-    assert len(waited) == 1 and 135 < waited[0] <= 140
+    result = deploy.destroy("acme", "acme")
+    assert _held(result) and "does not say when all of its name servers" in result["blocked"]
+    assert "accept_dangling_dns=true" in result["blocked"] and "lifetime of 60 seconds" in result["blocked"]
+    assert result["removed"] == ["DNS record bowtie.example.com", "instance i-1"]
+    # However long passes, time alone never releases it.
+    now = deploy.time.time()
+    monkeypatch.setattr(deploy.time, "time", lambda: now + 86400)
+    again = deploy.destroy("acme", "acme")
+    assert _held(again) and again["removed"] == [] and not _destroyed(cloud) and waited == []
+    result = deploy.destroy("acme", "acme", accept_dangling_dns=True)
+    assert result["removed"][0] == "address 203.0.113.10" and not state.exists("acme") and waited == []
+    assert "still_there" not in result  # the record itself is gone
 
 
-def test_a_record_with_a_long_lifetime_is_waited_for_across_calls_with_everything_still_in_place(cloud, monkeypatch):
+def test_a_record_with_a_long_lifetime_is_waited_for_across_calls_with_only_the_address_kept(cloud, monkeypatch):
     _plan()
     _apply()
     cloud.ttl = 3600
@@ -658,13 +681,13 @@ def test_a_record_with_a_long_lifetime_is_waited_for_across_calls_with_everythin
     waited = []
     monkeypatch.setattr(deploy.time, "sleep", waited.append)
     result = deploy.destroy("acme", "acme")
-    assert "(3600 seconds)" in result["blocked"] and "about 60 more minutes" in result["blocked"]
-    assert not _destroyed(cloud) and waited == [] and state.exists("acme")
+    assert _held(result) and "(3600 seconds)" in result["blocked"] and "about 60 more minutes" in result["blocked"]
+    assert "instance i-1" in result["removed"] and not _destroyed(cloud) and waited == [] and state.exists("acme")
     now[0] += 1800
     assert "about 30 more minutes" in deploy.destroy("acme", "acme")["blocked"]
     now[0] += 1790
     result = deploy.destroy("acme", "acme")
-    assert "instance i-1" in result["removed"] and waited == [10.0]
+    assert result["removed"][0] == "address 203.0.113.10" and waited == [10.0]
     assert len([d for d in cloud.did if d[0] == "unrecord"]) == 1
 
 
@@ -674,20 +697,45 @@ def test_a_record_layout_these_tools_do_not_interpret_blocks_removal(cloud):
     cloud.other.add("bowtie.example.com")  # now several record sets under the name, or an alias
     result = deploy.destroy("acme", "acme")
     assert "could not be checked" in result["blocked"] and result["removed"] == []
-    assert not _destroyed(cloud) and state.exists("acme")
+    assert not [d for d in cloud.did if d[0] in ("destroy", "all-but-address")] and state.exists("acme")
 
 
-def test_a_record_of_ours_that_someone_else_removed_is_treated_as_only_just_gone(cloud, monkeypatch):
+def test_a_record_of_ours_that_someone_else_removed_keeps_the_address_until_the_person_says(cloud, monkeypatch):
     _plan()
     _apply()
-    del cloud.records["bowtie.example.com"]
-    cloud.RECORD_TTL, cloud.UNCONFIRMED_SECONDS = 60, 120
+    del cloud.records["bowtie.example.com"]  # or the removal was asked for and this computer stopped before noting it
     waited = []
     monkeypatch.setattr(deploy.time, "sleep", waited.append)
     result = deploy.destroy("acme", "acme")
-    assert "blocked" in result and not _destroyed(cloud)  # three minutes: longer than one call holds an address
+    assert _held(result) and "did not remove it themselves" in result["blocked"]
+    assert "accept_dangling_dns=true" in result["blocked"] and not _destroyed(cloud) and waited == []
     dns = state.load("acme")["dns"]
-    assert dns["created"] is False and dns["ttl"] == 60 and not [d for d in cloud.did if d[0] == "asked"]
+    assert dns["created"] is False and dns["lost"] is True and not [d for d in cloud.did if d[0] == "asked"]
+    assert _held(deploy.destroy("acme", "acme"))
+    assert "address 203.0.113.10" in deploy.destroy("acme", "acme", accept_dangling_dns=True)["removed"]
+
+
+def test_a_name_kept_somewhere_else_that_stopped_pointing_here_keeps_the_address_until_the_person_says(cloud, monkeypatch):
+    cloud.zone = None  # the user keeps the record where their domain is hosted
+    _plan()
+    monkeypatch.setattr(deploy, "_resolves_to", lambda host, ip: True)
+    _apply()
+    deploy.status("acme")  # the name led here, so the Controller was started
+    monkeypatch.setattr(deploy, "_points_at", lambda host, ip: "no")  # they have since deleted their record
+    result = deploy.destroy("acme", "acme")
+    assert _held(result) and "do not manage that DNS record" in result["blocked"] and "instance i-1" in result["removed"]
+    assert not _destroyed(cloud)
+    assert "address 203.0.113.10" in deploy.destroy("acme", "acme", accept_dangling_dns=True)["removed"]
+
+
+def test_an_address_no_name_ever_led_to_is_given_up_at_once(cloud, monkeypatch):
+    cloud.zone = None
+    _plan()
+    monkeypatch.setattr(deploy, "_resolves_to", lambda host, ip: False)
+    _apply()  # waiting for the user to add a record they never added: nothing was started
+    monkeypatch.setattr(deploy, "_points_at", lambda host, ip: "no")
+    result = deploy.destroy("acme", "acme")
+    assert "address 203.0.113.10" in result["removed"] and not state.exists("acme")
 
 
 def test_the_user_can_accept_the_risk_and_skip_the_waits(cloud, monkeypatch):
@@ -698,7 +746,6 @@ def test_the_user_can_accept_the_risk_and_skip_the_waits(cloud, monkeypatch):
     monkeypatch.setattr(deploy.time, "sleep", waited.append)
     result = deploy.destroy("acme", "acme", accept_dangling_dns=True)
     assert "instance i-1" in result["removed"] and waited == [] and not state.exists("acme")
-    assert "may still point at" in result["still_there"]
 
 
 def test_a_retried_launch_sends_the_same_request(cloud, monkeypatch):

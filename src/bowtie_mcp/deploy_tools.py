@@ -104,16 +104,19 @@ def destroy_deployment(name: str, confirm_name: str, accept_dangling_dns: bool =
     user's explicit agreement first; confirm_name must repeat the name.
 
     If a DNS record these tools did not create still points at the
-    deployment's address, nothing is removed and the answer says why. Pass
-    accept_dangling_dns=true only after the user has agreed to leave that
-    name pointing at an address they will no longer hold.
+    deployment's address, nothing is removed and the answer says why.
 
-    The DNS record these tools created goes first, and the address is given
-    up only once the DNS provider confirms the record is gone and resolvers
-    can no longer be answering with it. On AWS that is usually a minute or
-    two inside this call. On Google Cloud, and whenever it will be longer,
-    the answer says so under "blocked" with nothing else removed; call again
-    when it says to.
+    The DNS record these tools created goes first. The address is given up
+    only when it is established that no resolver can still be answering with
+    it: the DNS provider has confirmed the record is gone from all its name
+    servers, and the record's lifetime has passed since. On AWS that is
+    usually a minute or two inside this call. Where it cannot be established
+    (Google Cloud, a record kept somewhere else, a record someone else
+    removed), everything else is removed and the answer lists the address
+    under still_there, kept reserved, and says under blocked what to do.
+
+    Pass accept_dangling_dns=true only after the user has agreed to give up
+    an address that a name may still lead to.
     """
     return deploy.destroy(name, confirm_name, accept_dangling_dns)
 
