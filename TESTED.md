@@ -2,7 +2,36 @@
 
 Unit tests say the code does what its author meant. This page says what has been run against real cloud accounts, real controllers and real computers, and what has not.
 
-Controller and client release: 26.11.003. Dates: 2026-12-01 and 2026-12-02.
+Controller and client release: 26.11.003. Dates: 2026-12-01 to 2026-12-03.
+
+## 0.3.0: adding a Controller to a running deployment
+
+Run against real things on 2026-12-03 in a lab AWS account, Controller release 26.11.003. A Controller
+deployed by these tools stood in for a customer's existing cluster and was attached the way a customer
+attaches theirs: `bowtie-mcp connect`, then `bowtie-mcp sync-key`.
+
+| Path | Result |
+|---|---|
+| The sync key | A Controller deployed with 0.3.0 started with the key these tools gave it. `sync-key` refused a wrong key, with the Controller itself saying so, and stored the right one after the Controller confirmed it. |
+| A second Controller in the same site (us-west-2) | Planned from the cluster's own answers: its site, a Controller to join through, release 26.11.003 and the image for it. Joined about 1.5 minutes after launch. That cluster let Controllers in on the key alone (the image's default), and the tool reported it as already approved. |
+| A third Controller in a new site (us-east-1) | With key-only approval switched off on the cluster, it waited for approval. The tool recognised it by name and address and approved it through the cluster's API; it joined and was ready about 3.5 minutes after launch. While still starting it reported no site, which the tool now accepts until it has joined and then checks. The new site carries the planned name. |
+| A client through the cluster | A Linux client approved through the attached cluster held tunnels to all three Controllers. With the original Controller's instance stopped, the client still reached the site's private network through the second Controller. |
+| Removing the added Controllers | Each removal took out its machine, address, firewall group and DNS record, then its device and Controller records in the cluster. The original Controller and its records were untouched, and the client kept working through it. Removing the attached cluster's record was refused while Controllers added to it remained. |
+| A region whose network cannot reach the internet | The lab account's default network in us-east-2 sends internet traffic to a NAT gateway that no longer exists. The first Controller placed there never came up. Planning now refuses such a subnet, and did so there. |
+| Approval required for joining Controllers | Run on the lab Controller: the step that makes joining Controllers wait for approval switched the setting off and kept the other 29 configuration fields as they were. |
+
+Found by running it, and fixed: a Controller that is still starting reports no site yet, so a check
+on its site before approval refused it; the cluster called a new site "New Site" until its name was
+given to it; a subnet without a working internet route was accepted.
+
+Not run against anything real in 0.3.0:
+
+- Adding a Controller on Google Cloud, or to a cluster on Google Cloud.
+- A cluster with a large organization. How long joining takes, and the load it puts on the Controller it joins through, are unmeasured.
+- A cluster whose Controllers use certificates from a private authority, or private DNS names. A new Controller has to trust the one it joins through.
+- The route to a new site's network, end to end. The lab's two regions use the same default network range, so it was switched off there; it is covered by tests.
+- Removing a site these tools made for an added Controller. Covered by tests; in the lab run that site was made before the fix that records it, and was removed by hand.
+- A first deployment with 0.3.0 from start to finish with the approval step in place. The step itself ran on a real Controller, as above.
 
 ## 0.2.1: what changed and what has been run
 
@@ -110,4 +139,4 @@ The deploy, client and rule-change modules were tested under another package nam
 
 ## Automated
 
-485 tests, passing on Python 3.11, 3.12 and 3.13 against the built wheel, and with outside network access blocked. They use `pytest-httpx`, a stand-in controller whose answers were corrected to match a live one, local TLS servers, and a real listener on a loopback port. `tests/test_hardening.py` has a test for each property the security reviews found broken. The administrator step's configuration rule is run through `/bin/sh` on the same cases as the rule in Python.
+530 tests, passing on Python 3.11, 3.12 and 3.13 against the built wheel, and with outside network access blocked. They use `pytest-httpx`, a stand-in controller whose answers were corrected to match a live one, local TLS servers, and a real listener on a loopback port. `tests/test_hardening.py` has a test for each property the security reviews found broken. The administrator step's configuration rule is run through `/bin/sh` on the same cases as the rule in Python.
