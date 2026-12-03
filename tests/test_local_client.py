@@ -3,6 +3,7 @@ proven to be Bowtie's, and what runs with administrator rights."""
 
 import base64
 import hashlib
+import shutil
 import subprocess
 
 import httpx
@@ -48,7 +49,7 @@ def mac(monkeypatch, tmp_path, downloads):
     administrator step that records what it was asked to run."""
     monkeypatch.setattr(local_client, "config_dir", lambda: tmp_path / "configuration")
     monkeypatch.setattr(local_client.platform, "system", lambda: "Darwin")
-    monkeypatch.setattr(local_client, "verify_publisher", lambda path, want: "signed with Bowtie's Apple Developer ID")
+    monkeypatch.setattr(local_client, "verify_publisher", lambda path, want, data=None: "signed with Bowtie's Apple Developer ID")
     ran = []
     monkeypatch.setattr(local_client, "_run_elevated", lambda command: ran.append(command) or (True, ""))
     return ran
@@ -108,6 +109,156 @@ def test_a_checksum_that_is_not_a_checksum_is_refused(downloads):
         local_client.latest_package({"os": "macos", "type": "pkg"})
 
 
+# -- where the download service may send us ---------------------------------------------
+
+
+def _service(monkeypatch, handle):
+    asked = []
+
+    def record(request):
+        asked.append(str(request.url))
+        return handle(request)
+
+    real = httpx.Client
+    monkeypatch.setattr(local_client.httpx, "Client",
+                        lambda *a, **k: real(*a, **{**k, "transport": httpx.MockTransport(record)}))
+    return asked
+
+
+PACKAGE = {"id": 7, "name": "Bowtie.pkg", "version": "1", "sha256": hashlib.sha256(b"x").hexdigest()}
+
+
+@pytest.mark.parametrize("location", [
+    "https://evil.example.com/Bowtie.pkg",
+    "http://bowtie-os-artifacts.s3.amazonaws.com/Bowtie.pkg",       # not HTTPS
+    "https://bowtie-os-artifacts.s3.amazonaws.com.evil.example/x",  # a look-alike name
+    "https://169.254.169.254/latest/meta-data/",                     # an address inside the user's network
+    "https://user@api.bowtie.works/x",
+    "https://api.bowtie.works:8443/x",
+])
+def test_a_redirect_away_from_bowties_hosts_is_not_followed(monkeypatch, tmp_path, location):
+    asked = _service(monkeypatch, lambda request: httpx.Response(302, headers={"location": location}))
+    with pytest.raises(local_client.ClientError, match="not Bowtie's"):
+        local_client.download(PACKAGE, tmp_path)
+    assert len(asked) == 1 and list(tmp_path.iterdir()) == []  # nothing was requested there
+
+
+def test_a_redirect_to_bowties_own_storage_is_followed(monkeypatch, tmp_path):
+    def handle(request):
+        if request.url.host == "api.bowtie.works":
+            return httpx.Response(302, headers={"location": "https://bowtie-os-artifacts.s3.amazonaws.com/Bowtie.pkg?sig=1"})
+        return httpx.Response(200, content=b"x")
+
+    asked = _service(monkeypatch, handle)
+    assert local_client.download(PACKAGE, tmp_path).read_bytes() == b"x"
+    assert [httpx.URL(url).host for url in asked] == ["api.bowtie.works", "bowtie-os-artifacts.s3.amazonaws.com"]
+
+
+def test_an_endless_chain_of_redirects_stops(monkeypatch, tmp_path):
+    asked = _service(monkeypatch, lambda request: httpx.Response(302, headers={"location": "https://api.bowtie.works/again"}))
+    with pytest.raises(local_client.ClientError, match="too many times"):
+        local_client.download(PACKAGE, tmp_path)
+    assert len(asked) == 5
+
+
+def test_a_compressed_answer_is_refused(monkeypatch, tmp_path):
+    _service(monkeypatch, lambda request: httpx.Response(200, content=b"x", headers={"content-encoding": "gzip"}))
+    with pytest.raises(local_client.ClientError, match="compressed"):
+        local_client.download(PACKAGE, tmp_path)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_an_oversized_answer_about_packages_is_refused(monkeypatch):
+    monkeypatch.setattr(local_client, "MAX_ANSWER_BYTES", 10)
+    _service(monkeypatch, lambda request: httpx.Response(200, content=b"[" + b"1," * 50 + b"1]"))
+    with pytest.raises(local_client.ClientError, match="too large"):
+        local_client.latest_package({"os": "macos", "type": "pkg"})
+
+
+def test_a_download_that_outlives_its_time_is_stopped_and_removed(monkeypatch, tmp_path):
+    _service(monkeypatch, lambda request: httpx.Response(200, content=b"x" * 10))
+    monkeypatch.setattr(local_client, "DOWNLOAD_SECONDS", -1)
+    with pytest.raises(local_client.ClientError, match="too long"):
+        local_client.download(PACKAGE, tmp_path)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_requests_to_the_download_service_refuse_compression_and_do_not_follow_redirects_themselves():
+    with local_client._http() as http:
+        assert http.follow_redirects is False and http.headers["accept-encoding"] == "identity"
+
+
+# -- which Controller this computer already belongs to -------------------------------------
+
+
+def test_another_controller_is_told_apart_exactly_not_by_how_its_name_starts(mac, downloads, tmp_path):
+    conf = tmp_path / "configuration"
+    conf.mkdir()
+    # A different Controller whose address merely begins with ours.
+    (conf / "work.conf").write_text('entrypoint = [ "https://bowtie.example.com.evil.example" ]\n')
+    result = local_client.install("acme", "bowtie.example.com")
+    assert result["installed"] is False and mac == [] and downloads["requests"] == []
+    assert result["existing_configuration"] == {"work.conf": ["https://bowtie.example.com.evil.example"]}
+
+
+def test_the_same_controller_written_another_way_is_still_the_same(mac, downloads, tmp_path):
+    conf = tmp_path / "configuration"
+    conf.mkdir()
+    (conf / "acme.conf").write_text('entrypoint = [ "https://BOWTIE.example.com/" ]\n')
+    assert local_client.install("acme", "bowtie.example.com")["installed"] is True
+
+
+def test_a_configuration_that_cannot_be_understood_counts_as_another_controller(mac, downloads, tmp_path):
+    conf = tmp_path / "configuration"
+    conf.mkdir()
+    (conf / "odd.conf").write_text("entrypoint = [ not toml")
+    assert local_client.install("acme", "bowtie.example.com")["installed"] is False and mac == []
+
+
+def test_when_the_configuration_cannot_be_read_the_administrator_step_decides(mac, downloads, monkeypatch):
+    monkeypatch.setattr(local_client, "existing_controllers", lambda: None)
+
+    def refuse(command):
+        raise local_client._SetUpElsewhere("elsewhere")
+
+    monkeypatch.setattr(local_client, "_run_elevated", refuse)
+    result = local_client.install("acme", "bowtie.example.com")
+    assert result["installed"] is False and "another controller" in result["reason"]
+    assert not list((state.home() / "installs" / "acme").iterdir())
+
+
+def _program_with_config(tmp_path, text):
+    """The fixed program with its configuration folder moved to a temporary place, run up to its first check."""
+    folder = tmp_path / "etc"
+    folder.mkdir(exist_ok=True)
+    (folder / "other.conf").write_text(text)
+    program = local_client._UNIX_HELPER.replace("confdir=/etc/bowtie/configuration", f"confdir={folder}")
+    return subprocess.run(["/bin/sh", "-c", program, "bowtie-install", "pkg", "/nonexistent", "0" * 64, "acme.conf",
+                           "bowtie.example.com", "T", FPR, ""], capture_output=True, text=True)
+
+
+@pytest.mark.parametrize("text, code", [
+    ('entrypoint = [ "https://other.example.org" ]\n', 67),
+    ('entrypoint = [ "https://bowtie.example.com.evil.example" ]\n', 67),
+    ('entrypoint = [ "https://bowtie.example.com", "https://other.example.org" ]\n', 67),
+    ("entrypoint = [ 'http://bowtie.example.com' ]\n", 67),
+])
+def test_the_fixed_program_itself_refuses_a_computer_set_up_elsewhere(tmp_path, text, code):
+    done = _program_with_config(tmp_path, text)
+    assert done.returncode == code and "another Controller" in done.stderr
+
+
+def test_the_fixed_program_accepts_its_own_controller_and_goes_on_to_check_the_file(tmp_path):
+    done = _program_with_config(tmp_path, 'entrypoint = [ "https://bowtie.example.com/" ]\n')
+    assert done.returncode not in (0, 64, 67)  # past the configuration check; the missing file stops it next
+
+
+def test_only_an_rpm_install_carries_the_release_key_to_the_administrator_step():
+    command = local_client._unix_command("rpm", local_client.Path("/x/bowtie.rpm"), "0" * 64, "acme.conf", "bowtie.example.com")
+    assert command[-2] == FPR and "BEGIN PGP PUBLIC KEY BLOCK" in command[-1]
+    assert local_client._unix_command("deb", local_client.Path("/x/b.deb"), "0" * 64, "acme.conf", "bowtie.example.com")[-1] == ""
+
+
 # -- the administrator step ---------------------------------------------------------
 
 
@@ -121,28 +272,46 @@ def test_the_administrator_step_is_one_fixed_program_with_values_passed_as_data(
     assert result["computer"] == local_client.this_computer() and "installer_output" not in result
     (command,) = mac
     assert command[:4] == ["/bin/sh", "-c", local_client._UNIX_HELPER, "bowtie-install"]
-    kind, path, sha, conf, host, team = command[4:]
+    kind, path, sha, conf, host, team, fingerprint, key = command[4:]
     assert (kind, sha, conf, host, team) == ("pkg", downloads["sha"], "acme.conf", "bowtie.example.com", local_client.MACOS_TEAM_ID)
+    assert fingerprint == local_client.LINUX_KEY_FINGERPRINT.lower() and key == ""  # the key only travels with an RPM
     assert path.endswith("/installs/acme/Bowtie.pkg")
     # nothing about this install is written into the program text, and no script file is left on disk
     assert "bowtie.example.com" not in local_client._UNIX_HELPER and "acme" not in local_client._UNIX_HELPER
     assert not list((state.home() / "installs" / "acme").iterdir())
 
 
+FPR = local_client.LINUX_KEY_FINGERPRINT.lower()
+
+
+def _run_program(*args, cwd=None):
+    return subprocess.run(["/bin/sh", "-c", local_client._UNIX_HELPER, "bowtie-install", *args],
+                          capture_output=True, text=True, cwd=cwd)
+
+
 def test_the_fixed_program_parses_and_rechecks_what_it_is_given():
-    script = local_client._UNIX_HELPER
-    assert subprocess.run(["/bin/sh", "-n", "-c", script]).returncode == 0
-    # as root it refuses a host, file name or checksum outside the expected form, before touching anything
-    for bad in (["pkg", "/nonexistent", "0" * 64, "acme.conf", "host';id;'", "T"],
-                ["pkg", "/nonexistent", "0" * 64, "../x.conf", "bowtie.example.com", "T"],
-                ["pkg", "/nonexistent", "nothex", "acme.conf", "bowtie.example.com", "T"],
-                ["exe", "/nonexistent", "0" * 64, "acme.conf", "bowtie.example.com", "T"]):
-        done = subprocess.run(["/bin/sh", "-c", script, "bowtie-install", *bad], capture_output=True, text=True)
+    assert subprocess.run(["/bin/sh", "-n", "-c", local_client._UNIX_HELPER]).returncode == 0
+    # it refuses a host, file name, checksum, package type or fingerprint outside the expected form, before touching anything
+    for bad in (["pkg", "/nonexistent", "0" * 64, "acme.conf", "host';id;'", "T", FPR, ""],
+                ["pkg", "/nonexistent", "0" * 64, "../x.conf", "bowtie.example.com", "T", FPR, ""],
+                ["pkg", "/nonexistent", "nothex", "acme.conf", "bowtie.example.com", "T", FPR, ""],
+                ["exe", "/nonexistent", "0" * 64, "acme.conf", "bowtie.example.com", "T", FPR, ""],
+                ["rpm", "/nonexistent", "0" * 64, "acme.conf", "bowtie.example.com", "T", "not-a-fingerprint", ""]):
+        done = _run_program(*bad)
         assert done.returncode == 64, done.stderr
     # and it stops if the file is not the one that was checked (a missing file here)
-    done = subprocess.run(["/bin/sh", "-c", script, "bowtie-install", "pkg", "/nonexistent", "0" * 64, "acme.conf",
-                           "bowtie.example.com", "T"], capture_output=True, text=True)
-    assert done.returncode not in (0, 64)
+    done = _run_program("pkg", "/nonexistent", "0" * 64, "acme.conf", "bowtie.example.com", "T", FPR, "")
+    assert done.returncode not in (0, 64, 67)
+
+
+def test_the_fixed_program_uses_only_system_tools_and_runs_nothing_it_was_handed():
+    program = local_client._UNIX_HELPER
+    assert "PATH=/usr/sbin:/usr/bin:/sbin:/bin" in program.splitlines()[2]
+    assert "bowtie-cli" not in program and "/usr/local" not in program  # no client binary is run with these rights
+    assert "bowtie-cli" not in local_client._WINDOWS_HELPER
+    # the tools that grant the rights are named by full path
+    assert "'System32\\WindowsPowerShell" in local_client._windows_command(local_client.Path("x.msi"), "0" * 64, "acme.conf", "bowtie.example.com")[4]
+    assert local_client._powershell().lower().endswith("windowspowershell\\v1.0\\powershell.exe".replace("\\", local_client.os.sep))
 
 
 def test_a_host_name_that_is_not_a_host_name_never_reaches_the_installer(mac, downloads):
@@ -206,7 +375,7 @@ def test_the_windows_step_embeds_values_as_data_and_writes_no_script_file():
         local_client.Path(r"C:\Users\A B\.bowtie-mcp\installs\acme\bowtie.msi"), "0" * 64, "acme.conf",
         "bowtie.example.com",
     )
-    assert command[:4] == ["powershell", "-NoProfile", "-NonInteractive", "-Command"]
+    assert command[:4] == [local_client._powershell(), "-NoProfile", "-NonInteractive", "-Command"]
     encoded = command[4].split("'-EncodedCommand','")[1].split("'")[0]
     script = base64.b64decode(encoded).decode("utf-16-le")
     assert "@" not in script.replace("@(", "")  # every placeholder was filled
@@ -270,26 +439,64 @@ def _ar(members: dict) -> bytes:
     return out
 
 
-def test_the_signed_part_of_a_debian_package_is_what_debsigs_covers(tmp_path):
-    deb = tmp_path / "bowtie.deb"
-    deb.write_bytes(_ar({"debian-binary": b"2.0\n", "control.tar.xz": b"CTRL", "data.tar.xz": b"DATA!", "_gpgorigin": b"SIG"}))
-    assert local_client._deb_signed_parts(deb) == (b"2.0\nCTRLDATA!", b"SIG")
+GOOD_DEB = {"debian-binary": b"2.0\n", "control.tar.xz": b"CTRL", "data.tar.xz": b"DATA!", "_gpgorigin": b"SIG"}
 
 
-def test_a_debian_package_with_no_signature_is_refused(tmp_path):
-    deb = tmp_path / "bowtie.deb"
-    deb.write_bytes(_ar({"debian-binary": b"2.0\n", "control.tar.xz": b"CTRL", "data.tar.xz": b"DATA"}))
+def test_the_signed_part_of_a_debian_package_is_what_debsigs_covers():
+    parts, signature = local_client._deb_signed_parts(_ar(GOOD_DEB))
+    assert b"".join(parts) == b"2.0\nCTRLDATA!" and signature == b"SIG"
+
+
+def test_a_debian_package_with_no_signature_is_refused():
+    unsigned = {name: data for name, data in GOOD_DEB.items() if name != "_gpgorigin"}
     with pytest.raises(local_client.ClientError, match="no Bowtie signature"):
-        local_client._deb_signed_parts(deb)
-    deb.write_bytes(b"not an archive at all")
-    with pytest.raises(local_client.ClientError, match="not in the expected format"):
-        local_client._deb_signed_parts(deb)
+        local_client._deb_signed_parts(_ar(unsigned))
+    with pytest.raises(local_client.ClientError, match="not in the form Bowtie publishes"):
+        local_client._deb_signed_parts(b"not an archive at all")
+
+
+def _ar_list(members: list) -> bytes:
+    """An archive from (name, data) pairs, so a name can be repeated."""
+    out = b"!<arch>\n"
+    for name, data in members:
+        out += f"{name:<16}{'0':<12}{'0':<6}{'0':<6}{'100644':<8}{len(data):<10}`\n".encode() + data
+        if len(data) % 2:
+            out += b"\n"
+    return out
+
+
+GOOD = list(GOOD_DEB.items())
+
+
+@pytest.mark.parametrize("label, members", [
+    # The package manager installs from the first data member; a verifier that kept the last one would check other bytes.
+    ("a second data member after the signed one", GOOD[:3] + [("data.tar.xz", b"EVIL!")] + GOOD[3:]),
+    ("a second data member before the signed one", GOOD[:2] + [("data.tar.xz", b"EVIL!")] + GOOD[2:]),
+    ("a second control member", GOOD[:1] + [("control.tar.xz", b"EVIL")] + GOOD[1:]),
+    ("two signatures under one name", GOOD + [("_gpgorigin", b"SIG2")]),
+    ("an extra member that is not a signature", GOOD[:3] + [("extra.bin", b"x")] + GOOD[3:]),
+    ("an ignored member before the control archive", GOOD[:1] + [("_ignored", b"x")] + GOOD[1:]),
+    ("members out of order", [GOOD[0], GOOD[2], GOOD[1], GOOD[3]]),
+    ("no format member first", GOOD[1:]),
+    ("a name with a path in it", GOOD[:3] + [("_gpg/../x", b"x")] + GOOD[3:]),
+    ("another format version", [("debian-binary", b"3.0\n")] + GOOD[1:]),
+])
+def test_a_debian_archive_the_package_manager_could_read_differently_is_refused(label, members):
+    with pytest.raises(local_client.ClientError, match="not in the form Bowtie publishes"):
+        local_client._deb_signed_parts(_ar_list(members))
+
+
+def test_a_debian_archive_that_is_cut_short_or_padded_is_refused():
+    good = _ar(GOOD_DEB)
+    for broken in (good[:-2], good + b"trailing bytes that are not a member", good.replace(b"`\n", b"!!", 1)):
+        with pytest.raises(local_client.ClientError, match="not in the form Bowtie publishes"):
+            local_client._deb_signed_parts(broken)
 
 
 def test_the_release_key_shipped_here_is_bowties(tmp_path):
     keyring = local_client._release_keyring(tmp_path)
     assert len(keyring.read_bytes()) > 500
-    gpg = local_client.shutil.which("gpg")
+    gpg = shutil.which("gpg")
     if gpg:
         shown = subprocess.run([gpg, "--show-keys", "--with-colons", str(keyring)], capture_output=True, text=True).stdout
         assert local_client.LINUX_KEY_FINGERPRINT in shown
